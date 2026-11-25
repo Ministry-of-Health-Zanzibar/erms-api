@@ -68,46 +68,28 @@ class RolesCotroller extends Controller
      */
     public function index()
     {
-        if (auth()->user()->hasRole('ROLE ADMIN') || auth()->user()->hasRole('ROLE ACCOUNTANT')) {
-            try {
-                $roles = DB::table('roles')
-                    ->select('roles.*')
-                    ->whereNotIn('name', ['ROLE ADMIN'])
-                    ->orderBy('id', 'asc')
-                    ->where('roles.created_by', '=', Auth::id())
-                    ->get();
+        $user = auth()->user();
 
-                $respose = [
-                    'data' => $roles,
-                    'statusCode' => 200,
-                ];
+        try {
+            $roles = DB::table('roles')->orderBy('id');
 
-                return response()->json($respose);
-            } catch (Exception $e) {
-
-                return Helper::serverError($e);
+            if (! $user->hasRole('ROLE ADMIN')) {
+                if ($user->hasRole('ROLE ACCOUNTANT')) {
+                    $roles->whereNotIn('name', ['ROLE ADMIN'])
+                        ->where('created_by', $user->getKey());
+                } elseif ($user->hasRole('ROLE NATIONAL') || $user->can('User Management')) {
+                    $roles->whereNotIn('name', ['ROLE ADMIN', 'ROLE NATIONAL']);
+                } else {
+                    return response()->json(['message' => 'Unauthorized', 'status' => 401]);
+                }
             }
-        } elseif (auth()->user()->hasRole('ROLE NATIONAL') || (auth()->user()->can('User Management') && ! auth()->user()->hasRole('ROLE ADMIN'))) {
-            try {
-                $roles = DB::table('roles')
-                    ->select('roles.*')
-                    ->whereNotIn('name', ['ROLE ADMIN', 'ROLE NATIONAL'])
-                    ->orderBy('id', 'asc')
-                    ->get();
 
-                $respose = [
-                    'data' => $roles,
-                    'statusCode' => 200,
-                ];
-
-                return response()->json($respose);
-            } catch (Exception $e) {
-
-                return Helper::serverError($e);
-            }
-        } else {
-            return response()
-                ->json(['message' => 'Unauthorized', 'status' => 401]);
+            return response()->json([
+                'data' => $roles->get(),
+                'statusCode' => 200,
+            ]);
+        } catch (Exception $e) {
+            return Helper::serverError($e);
         }
     }
 
