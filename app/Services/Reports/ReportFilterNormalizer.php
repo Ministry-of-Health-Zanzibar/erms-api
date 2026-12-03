@@ -47,6 +47,7 @@ final class ReportFilterNormalizer
             'group_by' => $this->nullableString($input['group_by'] ?? ($reportType === ReportDefinitionRegistry::TOP_DIAGNOSES ? 'diagnosis' : 'destination')),
             'detail_level' => $this->nullableString($input['detail_level'] ?? 'breakdown'),
             'gender' => $this->nullableString($input['gender'] ?? null),
+            'dashboard_gender' => filter_var($input['dashboard_gender'] ?? false, FILTER_VALIDATE_BOOLEAN),
             'age_from' => $ageFrom,
             'age_to' => $ageTo,
             'age_group' => $ageGroup,

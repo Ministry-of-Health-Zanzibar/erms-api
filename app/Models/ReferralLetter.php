@@ -66,6 +66,7 @@ class ReferralLetter extends Model
         'is_printed' => 'boolean',
         'printed_at' => 'datetime',
         'print_count' => 'integer',
+        'superseded_hospital' => 'array',
     ];
 
     public function Referral_letter()

@@ -244,17 +244,20 @@ class BillController extends Controller
             ], 422);
         }
 
-        // Create Bill
-        $bill = Bill::create([
-            'referral_id' => $data['referral_id'],
-            'total_amount' => $data['total_amount'],
-            'bill_period_start' => $data['bill_period_start'] ?? null,
-            'bill_period_end' => $data['bill_period_end'] ?? null,
-            'sent_date' => Carbon::now(),
-            'bill_file_id' => $data['bill_file_id'],
-            'bill_status' => 'Pending',
-            'created_by' => Auth::id(),
-        ]);
+        $bill = DB::transaction(function () use ($data, $billFile): Bill {
+            $this->ensureBillFileMatchesConfirmedHospital((int) $data['referral_id'], $billFile);
+
+            return Bill::create([
+                'referral_id' => $data['referral_id'],
+                'total_amount' => $data['total_amount'],
+                'bill_period_start' => $data['bill_period_start'] ?? null,
+                'bill_period_end' => $data['bill_period_end'] ?? null,
+                'sent_date' => Carbon::now(),
+                'bill_file_id' => $data['bill_file_id'],
+                'bill_status' => 'Pending',
+                'created_by' => Auth::id(),
+            ]);
+        });
 
         if ($bill) {
             return response()->json([
@@ -634,14 +637,27 @@ class BillController extends Controller
         // Update created_by to the current user
         $data['created_by'] = Auth::id();
 
-        // Update the bill
-        $bill->update($data);
+        DB::transaction(function () use ($bill, $data): void {
+            $bill->fill($data);
+            if ($bill->isDirty(['referral_id', 'bill_file_id']) && $bill->bill_file_id !== null) {
+                $this->ensureBillFileMatchesConfirmedHospital((int) $bill->referral_id, BillFile::find($bill->bill_file_id));
+            }
+            $bill->save();
+        });
 
         return response()->json([
             'data' => $bill,
             'message' => 'Bill updated successfully.',
             'statusCode' => 200,
         ], 200);
+    }
+
+    private function ensureBillFileMatchesConfirmedHospital(int $referralId, ?BillFile $billFile): void
+    {
+        $referral = Referral::query()->lockForUpdate()->find($referralId);
+        abort_if($referral?->status === 'Confirmed' && $referral->hospital_id !== null && $billFile
+            && (int) $referral->hospital_id !== (int) $billFile->hospital_id,
+            409, 'The referral now belongs to a different hospital. Select the matching bill file.');
     }
 
     /**

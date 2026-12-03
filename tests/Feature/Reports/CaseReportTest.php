@@ -57,7 +57,12 @@ class CaseReportTest extends TestCase
             $t->integer('parent_referral_id')->nullable(); $t->integer('hospital_id')->nullable(); $t->string('status'); $t->timestamps(); $t->softDeletes();
         });
         Schema::create('hospital_user', function (Blueprint $t): void { $t->integer('user_id'); $t->integer('hospital_id'); });
-        Schema::create('hospitals', function (Blueprint $t): void { $t->integer('hospital_id'); $t->string('hospital_name'); });
+        Schema::create('hospitals', function (Blueprint $t): void {
+            $t->integer('hospital_id'); $t->string('hospital_name'); $t->integer('referral_type_id')->nullable(); $t->softDeletes();
+        });
+        Schema::create('referral_types', function (Blueprint $t): void {
+            $t->integer('referral_type_id'); $t->string('referral_type_code'); $t->string('referral_type_name'); $t->softDeletes();
+        });
         Schema::create('boarded_out_letters', function (Blueprint $t): void {
             $t->integer('id')->primary(); $t->integer('patient_histories_id'); $t->integer('referral_id')->nullable();
             $t->string('reference_number')->nullable(); $t->string('receiver')->nullable(); $t->softDeletes();
@@ -259,6 +264,89 @@ class CaseReportTest extends TestCase
             ->assertJsonPath('data.medical_history.untracked_total', 1)
             ->assertJsonPath('data.medical_history.statuses.0.case_percentage', 100);
         $this->getJson('/api/reports/caseStatusTracking?start_date=2026-10-09&end_date=2026-01-01')->assertUnprocessable();
+    }
+
+    public function test_dashboard_hospital_counts_exclude_internal_hospitals_and_include_zero_counts(): void
+    {
+        $user = $this->user();
+        $user->id = 1;
+        $user->shouldReceive('can')->with('View Referral Dashboard')->andReturn(true);
+        $this->actingAs($user, 'sanctum');
+
+        DB::table('referral_types')->insert([
+            ['referral_type_id' => 10, 'referral_type_code' => 'REFTYPE1', 'referral_type_name' => 'MAINLAND'],
+            ['referral_type_id' => 80, 'referral_type_code' => 'REFTYPE3', 'referral_type_name' => 'INTERNAL'],
+            ['referral_type_id' => 81, 'referral_type_code' => 'GENERATED', 'referral_type_name' => 'Internal'],
+        ]);
+        DB::table('hospitals')->insert([
+            ['hospital_id' => 3, 'hospital_name' => 'LUMUMBA', 'referral_type_id' => 10, 'deleted_at' => null],
+            ['hospital_id' => 4, 'hospital_name' => 'New Hospital', 'referral_type_id' => 10, 'deleted_at' => null],
+            ['hospital_id' => 5, 'hospital_name' => 'Archived Hospital', 'referral_type_id' => 10, 'deleted_at' => '2026-10-01'],
+            ['hospital_id' => 6, 'hospital_name' => 'Internal Hospital', 'referral_type_id' => 80, 'deleted_at' => null],
+            ['hospital_id' => 7, 'hospital_name' => 'Internal Hospital with Custom Code', 'referral_type_id' => 81, 'deleted_at' => null],
+        ]);
+        DB::table('referrals')->where('referral_id', 1)->update(['hospital_id' => 3, 'created_at' => '2026-10-01']);
+        DB::table('referrals')->where('referral_id', 2)->update(['hospital_id' => 4, 'created_at' => '2026-10-01', 'deleted_at' => '2026-10-01']);
+
+        $url = '/api/reports/referralByHospital';
+        $this->getJson($url)->assertOk()
+            ->assertJsonCount(4, 'hospitals')
+            ->assertJsonFragment(['hospital_id' => 4, 'hospital_name' => 'New Hospital', 'referrals_count' => 0])
+            ->assertJsonMissing(['hospital_name' => 'Archived Hospital'])
+            ->assertJsonMissing(['hospital_name' => 'Internal Hospital'])
+            ->assertJsonMissing(['hospital_name' => 'Internal Hospital with Custom Code'])
+            ->assertJsonPath('totalReferralsByLumumba', 1);
+
+        DB::table('referrals')->where('referral_id', 2)->update(['deleted_at' => null]);
+        $this->getJson($url)->assertOk()
+            ->assertJsonFragment(['hospital_id' => 4, 'hospital_name' => 'New Hospital', 'referrals_count' => 1]);
+    }
+
+    public function test_chart_drilldowns_match_hospital_and_gender_referral_counts(): void
+    {
+        Schema::table('patients', function (Blueprint $t): void {
+            $t->string('gender')->nullable(); $t->date('date_of_birth')->nullable(); $t->string('location_id')->nullable();
+        });
+        Schema::create('diagnoses', function (Blueprint $t): void {
+            $t->integer('diagnosis_id'); $t->string('diagnosis_code'); $t->string('diagnosis_name'); $t->softDeletes();
+        });
+        Schema::create('diagnosis_referral', function (Blueprint $t): void {
+            $t->integer('diagnosis_id'); $t->integer('referral_id');
+        });
+        DB::table('patients')->where('patient_id', 1)->update(['gender' => ' M ']);
+        DB::table('patients')->where('patient_id', 2)->update(['gender' => 'Female']);
+        DB::table('patients')->where('patient_id', 3)->update(['gender' => 'Female']);
+        DB::table('referrals')->where('referral_id', 1)->update(['hospital_id' => 1, 'created_at' => '2026-10-02']);
+        DB::table('referrals')->where('referral_id', 2)->update(['hospital_id' => 1, 'created_at' => '2026-10-03', 'status' => 'Pending']);
+        DB::table('referrals')->insert([
+            ['referral_id' => 3, 'patient_id' => 2, 'hospital_id' => 1, 'status' => 'Confirmed', 'created_at' => '2026-09-01'],
+            ['referral_id' => 4, 'patient_id' => 3, 'hospital_id' => 1, 'status' => 'Confirmed', 'created_at' => '2026-10-01'],
+        ]);
+
+        $user = $this->user();
+        $user->id = 1;
+        $user->shouldReceive('hasAnyRole')->andReturn(false);
+        $user->shouldReceive('can')->with('View Referral Dashboard')->andReturn(true);
+        $user->shouldReceive('can')->with('View Report')->andReturn(true);
+        $this->actingAs($user, 'sanctum');
+
+        $payload = ['report_type' => 'referrals_by_hospital', 'start_date' => '1900-01-01', 'end_date' => '2026-10-09'];
+        $this->getJson('/api/reports/referralByHospital')->assertOk()->assertJsonPath('hospitals.0.referrals_count', 3);
+        $this->postJson('/api/reports/generate', ['hospital_ids' => [1]] + $payload)
+            ->assertOk()->assertJsonPath('data.summary.total_referrals', 3);
+
+        $this->getJson('/api/reports/referralsByGender')->assertOk()->assertJsonPath('Male', 1)->assertJsonPath('Female', 1);
+        $this->postJson('/api/reports/generate', ['gender' => 'male', 'dashboard_gender' => true] + $payload)
+            ->assertOk()->assertJsonPath('data.summary.total_referrals', 1);
+        $this->postJson('/api/reports/generate', ['gender' => 'male'] + $payload)
+            ->assertOk()->assertJsonPath('data.summary.total_referrals', 2);
+
+        if (DB::getDriverName() === 'pgsql') {
+            $this->getJson('/api/reports/getMonthlyMaleAndFemaleReferralReport')->assertOk()
+                ->assertJsonPath('data.9.total_referrals', 1);
+        }
+        $this->postJson('/api/reports/generate', ['start_date' => '2026-10-01', 'dashboard_gender' => true] + $payload)
+            ->assertOk()->assertJsonPath('data.summary.total_referrals', 1);
     }
 
     public function test_case_exporters_receive_all_filtered_rows(): void

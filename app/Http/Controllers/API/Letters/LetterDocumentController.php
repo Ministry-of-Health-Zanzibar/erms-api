@@ -12,6 +12,7 @@ use App\Services\Letters\LetterDocumentService;
 use App\Services\TransferReferralService;
 use App\Support\HospitalDoctorAccess;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class LetterDocumentController extends Controller
 {
@@ -34,7 +35,11 @@ class LetterDocumentController extends Controller
             }
         }
 
-        $letter = $this->documents->findReferralLetter($referralId);
+        $letter = DB::transaction(function () use ($referralId): ?ReferralLetter {
+            Referral::whereKey($referralId)->sharedLock()->first();
+
+            return $this->documents->findReferralLetter($referralId);
+        });
 
         if (!$letter) {
             if (Referral::whereKey($referralId)->whereNotNull('parent_referral_id')->exists()) {
@@ -50,7 +55,7 @@ class LetterDocumentController extends Controller
         return $this->pdfResponse(
             $this->documents->renderReferral($letter, $language),
             $this->documents->filename('referral', $letter, $language),
-        );
+        )->header('X-Referral-Letter-Version', $this->referralLetterVersion($letter));
     }
 
     public function markReferralPrinted(Request $request, int $referralId)
@@ -67,23 +72,31 @@ class LetterDocumentController extends Controller
             }
         }
 
-        $letter = $this->documents->findReferralLetter($referralId);
+        return DB::transaction(function () use ($request, $referralId) {
+            Referral::whereKey($referralId)->lockForUpdate()->first();
+            $letter = $this->documents->findReferralLetter($referralId);
 
-        if (!$letter) {
-            if (Referral::whereKey($referralId)->whereNotNull('parent_referral_id')->exists()) {
-                return $this->transferLetterMissing();
+            if (! $letter) {
+                if (Referral::whereKey($referralId)->whereNotNull('parent_referral_id')->exists()) {
+                    return $this->transferLetterMissing();
+                }
+
+                return response()->json(['message' => 'Referral letter not found', 'statusCode' => 404], 404);
             }
-            return response()->json(['message' => 'Referral letter not found', 'statusCode' => 404], 404);
-        }
 
-        $language = $this->documents->defaultReferralLanguage($letter);
-        $event = $this->documents->recordPrint($letter, 'referral', $language, $request);
+            abort_if($request->filled('referral_letter_version')
+                && $request->input('referral_letter_version') !== $this->referralLetterVersion($letter),
+                409, 'The referral letter has changed. Reopen the letter before printing.');
 
-        return response()->json([
-            'message' => 'Referral letter print recorded successfully',
-            'data' => $this->printStatus($letter, $event),
-            'statusCode' => 200,
-        ]);
+            $language = $this->documents->defaultReferralLanguage($letter);
+            $event = $this->documents->recordPrint($letter, 'referral', $language, $request);
+
+            return response()->json([
+                'message' => 'Referral letter print recorded successfully',
+                'data' => $this->printStatus($letter, $event),
+                'statusCode' => 200,
+            ]);
+        });
     }
 
     public function followUpPdf(Request $request, int $letterId)
@@ -235,6 +248,11 @@ class LetterDocumentController extends Controller
             'Cache-Control' => 'private, no-store, max-age=0',
             'Pragma' => 'no-cache',
         ]);
+    }
+
+    private function referralLetterVersion(ReferralLetter $letter): string
+    {
+        return $letter->getKey().':'.$letter->referral?->hospital_id;
     }
 
     private function printStatus(ReferralLetter|HospitalLetter|BoardedOutLetter $letter, LetterPrintEvent $event): array

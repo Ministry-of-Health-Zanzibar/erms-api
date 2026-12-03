@@ -14,6 +14,7 @@ use App\Http\Controllers\API\Patients\MedicalBoadController;
 use App\Http\Controllers\API\Patients\PatientController;
 use App\Http\Controllers\API\Patients\PatientHistoryController;
 use App\Http\Controllers\API\Patients\PatientListController;
+use App\Http\Controllers\API\Patients\UploadedPdfPreviewController;
 use App\Http\Controllers\API\Payments\PaymentController;
 use App\Http\Controllers\API\Reasons\ReasonController;
 use App\Http\Controllers\API\ReferralLetters\ReferralLettersController;
@@ -109,6 +110,7 @@ Route::middleware(['auth:sanctum', 'not.blocked'])->group(function () {
     Route::get('referral/{referral_id}', [ReferralController::class, 'getReferralById']);
     Route::post('referral/action', [ReferralController::class, 'handleAction']);
     Route::post('referrals/confirm-referral-by-id/{referral_id}', [ReferralController::class, 'chooseHospitalAndConfirmReferral']);
+    Route::patch('referrals/{id}/confirmed-hospital', [ReferralController::class, 'changeConfirmedHospital'])->whereNumber('id');
     Route::patch('referrals/unBlock/{referralId}', [ReferralController::class, 'unBlockReferral']);
     Route::get('referrals-withbills/{referral_id}', [ReferralController::class, 'getReferralsWithBills']);
     Route::get('referrals-by-hospital/{hospital_id}/{bill_file_id}', [ReferralController::class, 'getReferralsByHospitalId']);
@@ -157,6 +159,9 @@ Route::middleware(['auth:sanctum', 'not.blocked'])->group(function () {
     Route::patch('patient-lists/unblock/{id}', [PatientListController::class, 'unBlockParentList']);
     Route::get('patient-lists/body-form/{id}', [PatientListController::class, 'getAllPatientsByPatientListId']);
     Route::post('patient-lists/assign-patients/{id}', [MedicalBoadController::class, 'assignPatientsToList']);
+
+    Route::get('file-previews/{directory}/{fileName}', [UploadedPdfPreviewController::class, 'show'])
+        ->whereIn('directory', UploadedPdfPreviewController::UPLOAD_DIRECTORIES);
 
     // Hospital Letters
     Route::get('hospital-letters/{letter_id}/file', [HospitalLetterController::class, 'file']);

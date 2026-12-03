@@ -260,6 +260,10 @@ class PatientHistoryWorkflowService
                 throw new RuntimeException('Only the latest active workflow event can be undone.');
             }
 
+            if ($event->action === ConfirmedHospitalChangeService::WORKFLOW_ACTION) {
+                throw new RuntimeException('Use Change confirmed hospital to correct the destination again.');
+            }
+
             if ($event->to_status !== null && $history->status !== $event->to_status) {
                 throw new RuntimeException('The patient history has changed since this event and cannot be safely undone.');
             }

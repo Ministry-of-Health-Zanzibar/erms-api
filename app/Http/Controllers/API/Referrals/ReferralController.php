@@ -9,6 +9,7 @@ use App\Models\Hospital;
 use App\Models\Referral;
 use App\Models\Bill;
 use App\Models\Payment;
+use App\Services\ConfirmedHospitalChangeService;
 use DB;
 use Illuminate\Http\Request;
 use App\Http\Controllers\Controller;
@@ -2150,13 +2151,25 @@ class ReferralController extends Controller
             'hospital_id' => ['nullable', 'numeric']
         ]);
 
-        $referral = Referral::findOrFail($id);
-        $referral->update([
-            'patient_id' => $data['patient_id'],
-            'reason_id' => $data['reason_id'],
-            'hospital_id' => $data['hospital_id'] ?? null,
-            'created_by' => Auth::id(),
-        ]);
+        $referral = DB::transaction(function () use ($id, $data): Referral {
+            $referral = Referral::query()->lockForUpdate()->findOrFail($id);
+            $hospitalId = $data['hospital_id'] ?? null;
+            if ($referral->status === 'Confirmed') {
+                if (array_key_exists('hospital_id', $data)) {
+                    abort_if((string) $hospitalId !== (string) $referral->hospital_id, 409, 'Use Change confirmed hospital for this referral.');
+                }
+                $hospitalId = $referral->hospital_id;
+            }
+
+            $referral->update([
+                'patient_id' => $data['patient_id'],
+                'reason_id' => $data['reason_id'],
+                'hospital_id' => $hospitalId,
+                'created_by' => Auth::id(),
+            ]);
+
+            return $referral;
+        });
 
         if ($referral) {
             return response([
@@ -2186,12 +2199,22 @@ class ReferralController extends Controller
             'hospital_id' => ['required', 'numeric']
         ]);
 
-        $referral = Referral::findOrFail($id);
-        $referral->update([
-            'hospital_id' => $data['hospital_id'],
-            'status' => 'Confirmed',
-            'confirmed_by' => Auth::id(),
-        ]);
+        $referral = DB::transaction(function () use ($id, $data): Referral {
+            $referral = Referral::query()->lockForUpdate()->findOrFail($id);
+            if ($referral->status === 'Confirmed') {
+                abort_if((int) $data['hospital_id'] !== (int) $referral->hospital_id, 409, 'Use Change confirmed hospital for this referral.');
+
+                return $referral;
+            }
+
+            $referral->update([
+                'hospital_id' => $data['hospital_id'],
+                'status' => 'Confirmed',
+                'confirmed_by' => Auth::id(),
+            ]);
+
+            return $referral;
+        });
 
         if ($referral) {
             return response([
@@ -2205,6 +2228,33 @@ class ReferralController extends Controller
                 'statusCode' => 500,
             ], 500);
         }
+    }
+
+    public function changeConfirmedHospital(Request $request, int $id, ConfirmedHospitalChangeService $hospitalChange)
+    {
+        abort_unless($request->user()->hasRole('ROLE DIRECTOR GENERAL'), 403, 'Only the Director General can change the confirmed hospital.');
+
+        $data = $request->validate([
+            'hospital_id' => ['required', 'integer', 'min:1'],
+            'expected_hospital_id' => ['present', 'nullable', 'integer', 'min:1'],
+            'reason' => ['required', 'string', 'max:2000'],
+        ]);
+
+        $result = $hospitalChange->change(
+            $id,
+            (int) $data['hospital_id'],
+            $data['expected_hospital_id'] === null ? null : (int) $data['expected_hospital_id'],
+            $data['reason'],
+        );
+
+        return response()->json([
+            'data' => $result['referral'],
+            'letter_reissued' => $result['letter_reissued'],
+            'message' => $result['letter_reissued']
+                ? 'Hospital changed. A replacement referral letter is ready to print.'
+                : 'Confirmed hospital changed.',
+            'statusCode' => 200,
+        ]);
     }
 
     /**

@@ -17,6 +17,8 @@ use Illuminate\Support\Facades\DB;
  */
 final class DynamicReferralReport
 {
+    public const DASHBOARD_START_DATE = '1900-01-01';
+
     public function __construct(private readonly ReportDataScope $scope)
     {
     }
@@ -144,6 +146,15 @@ final class DynamicReferralReport
         ];
     }
 
+    public function dashboardReferrals(User $user, bool $byGender = false, ?string $startDate = null): Builder
+    {
+        return $this->referralBaseQuery([
+            'start_date' => $startDate ?? self::DASHBOARD_START_DATE,
+            'end_date' => today()->toDateString(),
+            'dashboard_gender' => $byGender,
+        ], $user);
+    }
+
     private function referralBaseQuery(array $filters, User $user): Builder
     {
         $query = DB::table('referrals as r')
@@ -179,6 +190,11 @@ final class DynamicReferralReport
 
         if (($filters['referral_status'] ?? null) !== null) {
             $query->where('r.status', $filters['referral_status']);
+        }
+
+        if ($filters['dashboard_gender'] ?? false) {
+            $query->whereNotIn('r.status', ['Cancelled', 'Pending', 'Requested'])
+                ->whereRaw("LOWER(TRIM(COALESCE(p.gender, ''))) IN ('male', 'm', 'female', 'f')");
         }
 
         if (($filters['referral_type_id'] ?? null) !== null) {

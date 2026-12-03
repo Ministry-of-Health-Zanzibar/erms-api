@@ -89,6 +89,7 @@ class GenerateReportRequest extends FormRequest
             'group_by' => ['nullable', 'string', Rule::in(['destination', 'month', 'quarter', 'year', 'day', 'gender', 'diagnosis', 'status'])],
             'detail_level' => ['nullable', 'string', Rule::in(['summary', 'breakdown', 'details'])],
             'gender' => ['nullable', 'string', Rule::in(['male', 'female', 'other', 'Male', 'Female', 'Other'])],
+            'dashboard_gender' => ['sometimes', 'boolean'],
             'age_from' => ['nullable', 'integer', 'min:0', 'max:150'],
             'age_to' => ['nullable', 'integer', 'min:0', 'max:150', 'gte:age_from'],
             'age_group' => ['nullable', 'string', Rule::in(['0-4', '5-14', '15-24', '25-34', '35-44', '45-54', '55-64', '65+'])],
