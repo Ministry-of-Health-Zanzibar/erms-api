@@ -17,11 +17,13 @@ use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
+use Throwable;
 use Validator;
 
 class UsersCotroller extends Controller
@@ -220,6 +222,7 @@ class UsersCotroller extends Controller
     public function store(Request $request)
     {
         if (auth()->user()->hasRole('ROLE ADMIN') || auth()->user()->hasRole('ROLE NATIONAL') || auth()->user()->can('Create User')) {
+            $latestBirthDate = today()->subYearsNoOverflow(18)->toDateString();
             $validator = Validator::make($request->all(), [
                 'first_name' => ['required', 'string', 'max:100'],
                 'middle_name' => ['required', 'string', 'max:100'],
@@ -228,9 +231,12 @@ class UsersCotroller extends Controller
                 'phone_no' => ['required', 'string', 'max:30', Rule::unique('users', 'phone_no')],
                 'email' => ['required', 'string', 'email', 'max:255'],
                 'gender' => ['required', 'string', 'max:30'],
-                'date_of_birth' => ['required', 'date'],
+                'date_of_birth' => ['required', 'date', 'before_or_equal:'.$latestBirthDate],
                 'role_id' => ['required', 'integer', 'exists:roles,id'],
-            ], ['phone_no.unique' => self::PHONE_IN_USE]);
+            ], [
+                'phone_no.unique' => self::PHONE_IN_USE,
+                'date_of_birth.before_or_equal' => 'The user must be at least 18 years old.',
+            ]);
 
             if ($validator->fails()) {
                 return response()->json([
@@ -244,38 +250,25 @@ class UsersCotroller extends Controller
             if (count($check_value) == 0) {
                 try {
                     $password_plain = Str::password(12);
+                    $user = DB::transaction(function () use ($request, $password_plain): User {
+                        $user = User::create([
+                            'first_name' => $request->first_name,
+                            'middle_name' => $request->middle_name,
+                            'last_name' => $request->last_name,
+                            'address' => $request->address,
+                            'phone_no' => $request->phone_no,
+                            'gender' => $request->gender,
+                            'date_of_birth' => date('Y-m-d', strtotime($request->date_of_birth)),
+                            'email' => $request->email,
+                            'password' => Hash::make($password_plain),
+                            'login_status' => '0',
+                            'created_by' => Auth::id(),
+                        ]);
 
-                    // 2️⃣ Create the user
-                    $user = User::create([
-                        'first_name' => $request->first_name,
-                        'middle_name' => $request->middle_name,
-                        'last_name' => $request->last_name,
-                        'address' => $request->address,
-                        'phone_no' => $request->phone_no,
-                        'gender' => $request->gender,
-                        'date_of_birth' => date('Y-m-d', strtotime($request->date_of_birth)),
-                        'email' => $request->email,
-                        'password' => Hash::make($password_plain), // store hashed password
-                        'login_status' => '0',
-                        'created_by' => Auth::id(),
-                    ]);
+                        app(UserRoleService::class)->assign($user, Role::findOrFail((int) $request->role_id));
 
-                    // 3️⃣ Assign role
-                    app(UserRoleService::class)->assign($user, Role::findOrFail((int) $request->role_id));
-
-                    // 5️⃣ Send credentials email
-                    Mail::to($user->email)->send(new UserCredentialsMail($user, $password_plain));
-
-                    // 6️⃣ Return success response
-                    $successResponse = [
-                        'message' => 'User Account Created Successfully and credentials sent via email',
-                        'password' => $password_plain,
-                        'email' => $request->email,
-                        'statusCode' => 201,
-                    ];
-
-                    return response()->json($successResponse);
-
+                        return $user;
+                    });
                 } catch (Exception $e) {
                     if ($e instanceof UniqueConstraintViolationException && (
                         str_contains($e->errorInfo[2] ?? '', 'users_phone_no_unique')
@@ -290,6 +283,28 @@ class UsersCotroller extends Controller
 
                     return Helper::serverError($e);
                 }
+
+                $credentialsEmailed = true;
+                try {
+                    Mail::to($user->email)->send(new UserCredentialsMail($user, $password_plain));
+                } catch (Throwable $e) {
+                    $credentialsEmailed = false;
+                    Log::warning('Could not email a newly registered user their credentials.', [
+                        'user_id' => $user->getKey(),
+                        'error_type' => $e::class,
+                        'error_code' => $e->getCode(),
+                    ]);
+                }
+
+                return response()->json([
+                    'message' => $credentialsEmailed
+                        ? 'User Account Created Successfully and credentials sent via email'
+                        : 'The account was created. Email delivery failed. Give the temporary credentials below to the user securely.',
+                    'credentials_emailed' => $credentialsEmailed,
+                    'password' => $password_plain,
+                    'email' => $user->email,
+                    'statusCode' => 201,
+                ]);
 
             } else {
                 $errorResponse = [
