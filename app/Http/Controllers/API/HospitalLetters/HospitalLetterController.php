@@ -475,7 +475,15 @@ class HospitalLetterController extends Controller
         $validated['created_by'] = Auth::id();
 
         if ($isHospitalProposal) {
-            $letter = DB::transaction(function () use ($validated, $referral, $user): HospitalLetter {
+            $letter = DB::transaction(function () use ($validated, $referral, $user, $doctorAccess): HospitalLetter {
+                $referral = Referral::query()->lockForUpdate()->find($referral->getKey());
+                if (! $referral || ! $doctorAccess->canAccessReferral($user, $referral)) {
+                    if (! empty($validated['letter_file'])) {
+                        Storage::disk('local')->delete($validated['letter_file']);
+                    }
+                    abort(404, 'Follow-up request not found');
+                }
+
                 $letter = HospitalLetter::create([
                     'referral_id' => $referral->getKey(),
                     'content_summary' => $validated['content_summary'] ?? null,

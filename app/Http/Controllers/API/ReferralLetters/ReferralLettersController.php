@@ -367,6 +367,12 @@ class ReferralLettersController extends Controller
             $referral = Referral::query()
                 ->lockForUpdate()
                 ->findOrFail($referralId);
+            if ($referral->status === 'Confirmed' && isset($data['hospital_id'])
+                && (int) $data['hospital_id'] !== (int) $referral->hospital_id) {
+                DB::rollBack();
+
+                return response()->json(['message' => 'Use Change confirmed hospital for this referral.', 'statusCode' => 409], 409);
+            }
             $linkedHistory = app(\App\Services\ReferralCaseLinker::class)->requireHistory($referral);
             if (! empty($data['patient_histories_id']) && (int) $data['patient_histories_id'] !== (int) $linkedHistory->patient_histories_id) {
                 DB::rollBack();
@@ -683,28 +689,29 @@ class ReferralLettersController extends Controller
             'end_date' => ['nullable', 'string'],
         ]);
 
-        // Find referral letter
-        $Referral_letter = ReferralLetter::findOrFail($id);
+        $Referral_letter = DB::transaction(function () use ($id, $data, $user): ReferralLetter {
+            $referral = Referral::query()->lockForUpdate()->find($data['referral_id']);
+            $letter = ReferralLetter::query()->lockForUpdate()->findOrFail($id);
 
-        // Update referral letter
-        $Referral_letter->update([
-            'referral_id' => $data['referral_id'],
-            'letter_text' => $data['letter_text'],
-            'is_printed' => $data['is_printed'],
-            'start_date' => $data['start_date'] ?? null,
-            'end_date' => $data['end_date'] ?? null,
-            'created_by' => $user->id,
-        ]);
-
-        // Optionally update hospital_id in the referral if provided
-        if (! empty($data['hospital_id'])) {
-            $referral = Referral::find($data['referral_id']);
-            if ($referral) {
-                $referral->update([
-                    'hospital_id' => $data['hospital_id'],
-                ]);
+            if ($referral?->status === 'Confirmed' && ! empty($data['hospital_id'])) {
+                abort_if((int) $data['hospital_id'] !== (int) $referral->hospital_id, 409, 'Use Change confirmed hospital for this referral.');
             }
-        }
+
+            $letter->update([
+                'referral_id' => $data['referral_id'],
+                'letter_text' => $data['letter_text'],
+                'is_printed' => $data['is_printed'],
+                'start_date' => $data['start_date'] ?? null,
+                'end_date' => $data['end_date'] ?? null,
+                'created_by' => $user->id,
+            ]);
+
+            if ($referral && ! empty($data['hospital_id'])) {
+                $referral->update(['hospital_id' => $data['hospital_id']]);
+            }
+
+            return $letter;
+        });
 
         return response([
             'data' => $Referral_letter,
@@ -839,6 +846,8 @@ class ReferralLettersController extends Controller
                 'statusCode' => 404,
             ], 404);
         }
+
+        abort_if($Referral_letter->superseded_hospital !== null, 409, 'This letter was replaced after a hospital correction.');
 
         $Referral_letter->restore($id);
 

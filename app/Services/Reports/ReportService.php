@@ -972,7 +972,11 @@ final class ReportService
             };
         }
 
-        $display['Gender'] = $filters['gender'] === null ? 'All' : ucfirst($filters['gender']);
+        $dashboardGender = $filters['report_type'] === ReportDefinitionRegistry::REFERRALS_BY_HOSPITAL
+            && ($filters['dashboard_gender'] ?? false);
+        $display['Gender'] = $filters['gender'] === null
+            ? ($dashboardGender ? 'Male and Female' : 'All')
+            : ucfirst($filters['gender']);
         $display['Age'] = $filters['age_group'] ?? (($filters['age_from'] ?? null) !== null || ($filters['age_to'] ?? null) !== null
             ? (($filters['age_from'] ?? 0).'–'.($filters['age_to'] ?? '150').' years')
             : 'All');
@@ -993,7 +997,8 @@ final class ReportService
         }
 
         if ($filters['referral_status'] !== null || $filters['report_type'] === ReportDefinitionRegistry::REFERRALS_BY_HOSPITAL) {
-            $display['Referral status'] = $filters['referral_status'] ?? 'All';
+            $display['Referral status'] = $filters['referral_status']
+                ?? ($dashboardGender ? 'All except Cancelled, Pending and Requested' : 'All');
         }
 
         if ($filters['referral_type_id'] !== null || $filters['report_type'] === ReportDefinitionRegistry::REFERRALS_BY_HOSPITAL) {

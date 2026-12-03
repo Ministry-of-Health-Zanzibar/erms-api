@@ -2,12 +2,14 @@
 
 namespace Tests\Feature\Users;
 
+use App\Mail\UserCredentialsMail;
 use App\Models\AuditActivity;
 use App\Models\User;
 use App\Models\UserRoleChange;
 use App\Services\UserRoleService;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Schema;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
@@ -94,6 +96,27 @@ class UserRoleUpdateTest extends TestCase
         return $extra + ['first_name' => 'Updated', 'middle_name' => 'Test', 'last_name' => 'User',
             'address' => 'Zanzibar', 'phone_no' => '+255777000000', 'gender' => 'Male',
             'date_of_birth' => '1990-01-01', 'role_id' => $this->newRole->id];
+    }
+
+    public function test_registration_reports_a_duplicate_phone_number(): void
+    {
+        Mail::fake();
+        $email = 'registration@example.test';
+
+        $this->postJson('/api/userAccounts', $this->payload(['email' => $email]))
+            ->assertUnprocessable()
+            ->assertJsonPath('errors.phone_no.0', 'This phone number is already registered.');
+
+        $this->assertDatabaseMissing('users', ['email' => $email]);
+        Mail::assertNothingSent();
+
+        $this->postJson('/api/userAccounts', $this->payload(['email' => $email, 'phone_no' => '+255777000001']))
+            ->assertOk()
+            ->assertJsonPath('statusCode', 201);
+
+        $created = User::where('email', $email)->firstOrFail();
+        $this->assertTrue($created->hasRole($this->newRole));
+        Mail::assertSent(UserCredentialsMail::class);
     }
 
     public function test_update_saves_role_and_removes_stale_inherited_permissions(): void

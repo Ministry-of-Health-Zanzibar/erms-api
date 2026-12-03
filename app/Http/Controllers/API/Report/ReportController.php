@@ -4,8 +4,10 @@ namespace App\Http\Controllers\API\Report;
 
 use App\Http\Controllers\Controller;
 use App\Http\Helpers\Helper;
+use App\Models\Hospital;
 use App\Models\PatientHistory;
 use App\Services\Reports\CaseReport;
+use App\Services\Reports\DynamicReferralReport;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
@@ -137,7 +139,7 @@ class ReportController extends Controller
 
     // DASHBOARD ========================================================================//
 
-    public function referralsReportByGendr()
+    public function referralsReportByGendr(DynamicReferralReport $reports)
     {
         $user = auth()->user();
 
@@ -146,16 +148,10 @@ class ReportController extends Controller
         }
 
         try {
-            $referralsByGender = DB::table('referrals')
-                ->join('patients', 'patients.patient_id', '=', 'referrals.patient_id')
-                ->whereNull('referrals.deleted_at')
-                // Match the PascalCase 'Confirmed' from your migration
-                ->whereNotIn('referrals.status', ['Cancelled', 'Pending', 'Requested'])
-                ->select(
-                    DB::raw('LOWER(patients.gender) as gender'),
-                    DB::raw('COUNT(referrals.referral_id) as total')
-                )
-                ->groupBy(DB::raw('LOWER(patients.gender)'))
+            $referralsByGender = $reports->dashboardReferrals($user, true)
+                ->select([])
+                ->selectRaw('LOWER(TRIM(p.gender)) AS gender, COUNT(*) AS total')
+                ->groupByRaw('LOWER(TRIM(p.gender))')
                 ->get();
 
             $genderStats = $referralsByGender->pluck('total', 'gender')->toArray();
@@ -179,7 +175,7 @@ class ReportController extends Controller
 
     // DASHBOARD ========================================================================//
 
-    public function referralReportByHospital()
+    public function referralReportByHospital(DynamicReferralReport $reports)
     {
         $user = auth()->user();
 
@@ -188,18 +184,35 @@ class ReportController extends Controller
         }
 
         try {
-            // 1. Get counts grouped by name in one query
-            $reportData = DB::table('referrals')
-                ->join('hospitals', 'hospitals.hospital_id', '=', 'referrals.hospital_id')
-                ->whereNull('referrals.deleted_at')
-                ->select('hospitals.hospital_name', DB::raw('count(*) as total'))
-                ->groupBy('hospitals.hospital_name')
-                ->get()
-                ->pluck('total', 'hospital_name');
+            $hospitals = Hospital::withTrashed()
+                ->select('hospital_id', 'hospital_name', 'deleted_at')
+                ->withCount('referrals')
+                ->withExists(['referralType as is_internal_referral' => function ($type): void {
+                    $type->withTrashed()->where(fn ($query) => $query
+                        ->whereRaw('UPPER(referral_type_code) = ?', ['REFTYPE3'])
+                        ->orWhereRaw('UPPER(referral_type_name) = ?', ['INTERNAL']));
+                }])
+                ->orderBy('hospital_name')
+                ->orderBy('hospital_id')
+                ->get();
 
-            // 2. Define the exact keys your frontend expects
-            // This ensures "SIMS" stays 0 if not found in the query results
+            $dashboardCounts = $reports->dashboardReferrals($user)
+                ->select('r.hospital_id')
+                ->selectRaw('COUNT(*) AS total')
+                ->groupBy('r.hospital_id')
+                ->pluck('total', 'hospital_id');
+
+            // Older dashboard widgets still read the named totals.
+            $reportData = $hospitals->groupBy('hospital_name')->map->sum('referrals_count');
             $response = [
+                'hospitals' => $hospitals
+                    ->reject(fn (Hospital $hospital) => $hospital->trashed() || $hospital->is_internal_referral)
+                    ->map(fn (Hospital $hospital) => [
+                        'hospital_id' => $hospital->hospital_id,
+                        'hospital_name' => $hospital->hospital_name,
+                        'referrals_count' => (int) $dashboardCounts->get($hospital->hospital_id, 0),
+                    ])
+                    ->values(),
                 'totalReferralsByLumumba' => $reportData->get('LUMUMBA', 0),
                 'totalReferralsByMuhimbiliOrthopaedicInstitute' => $reportData->get('Muhimbili Orthopaedic Institute (MOI)', 0),
                 'totalReferralsByJakayaKikweteCardiacInstitute' => $reportData->get('Jakaya Kikwete Cardiac Institute (JKCI)', 0),
@@ -245,7 +258,7 @@ class ReportController extends Controller
     //         'statusCode' => 200,
     //     ]);
     // }
-    public function getMonthlyMaleAndFemaleReferralReport()
+    public function getMonthlyMaleAndFemaleReferralReport(DynamicReferralReport $reports)
     {
         $user = auth()->user();
 
@@ -253,22 +266,18 @@ class ReportController extends Controller
             return response(['message' => 'Forbidden', 'statusCode' => 403], 403);
         }
 
-        $year = date('Y');
+        $year = today()->year;
 
         // 1. Get raw DB aggregation
-        $raw = DB::table('referrals')
-            ->join('patients', 'referrals.patient_id', '=', 'patients.patient_id')
-            ->whereNotIn('referrals.status', ['Pending', 'Cancelled', 'Requested'])
-            ->whereNull('referrals.deleted_at')
-            ->whereYear('referrals.created_at', $year)
+        $raw = $reports->dashboardReferrals($user, true, $year.'-01-01')
             ->select(
-                DB::raw("TO_CHAR(referrals.created_at, 'YYYY-MM') as month"),
-                DB::raw("SUM(CASE WHEN LOWER(patients.gender) IN ('male', 'm') THEN 1 ELSE 0 END) as male_referrals"),
-                DB::raw("SUM(CASE WHEN LOWER(patients.gender) IN ('female', 'f') THEN 1 ELSE 0 END) as female_referrals"),
-                DB::raw('COUNT(referrals.referral_id) as total_referrals')
+                DB::raw("TO_CHAR(r.created_at, 'YYYY-MM') as month"),
+                DB::raw("SUM(CASE WHEN LOWER(TRIM(p.gender)) IN ('male', 'm') THEN 1 ELSE 0 END) as male_referrals"),
+                DB::raw("SUM(CASE WHEN LOWER(TRIM(p.gender)) IN ('female', 'f') THEN 1 ELSE 0 END) as female_referrals"),
+                DB::raw('COUNT(*) as total_referrals')
             )
-            ->groupBy(DB::raw("TO_CHAR(referrals.created_at, 'YYYY-MM')"))
-            ->orderBy(DB::raw("TO_CHAR(referrals.created_at, 'YYYY-MM')"))
+            ->groupBy(DB::raw("TO_CHAR(r.created_at, 'YYYY-MM')"))
+            ->orderBy('month')
             ->get()
             ->keyBy('month');
 

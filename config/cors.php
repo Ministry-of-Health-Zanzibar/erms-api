@@ -26,6 +26,7 @@ return [
 
     'exposed_headers' => [
         'Authorization', // expose JWT or token headers
+        'X-Referral-Letter-Version',
     ],
 
     'max_age' => 0,

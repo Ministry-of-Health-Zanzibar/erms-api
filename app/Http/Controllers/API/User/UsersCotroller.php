@@ -13,6 +13,7 @@ use App\Support\SuperAdminAccess;
 use App\Support\Pagination;
 use DB;
 use Exception;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
@@ -25,6 +26,8 @@ use Validator;
 
 class UsersCotroller extends Controller
 {
+    private const PHONE_IN_USE = 'This phone number is already registered.';
+
     public function __construct()
     {
         $this->middleware('auth:sanctum');
@@ -222,12 +225,12 @@ class UsersCotroller extends Controller
                 'middle_name' => ['required', 'string', 'max:100'],
                 'last_name' => ['required', 'string', 'max:100'],
                 'address' => ['required', 'string', 'max:255'],
-                'phone_no' => ['required', 'string', 'max:30'],
+                'phone_no' => ['required', 'string', 'max:30', Rule::unique('users', 'phone_no')],
                 'email' => ['required', 'string', 'email', 'max:255'],
                 'gender' => ['required', 'string', 'max:30'],
                 'date_of_birth' => ['required', 'date'],
                 'role_id' => ['required', 'integer', 'exists:roles,id'],
-            ]);
+            ], ['phone_no.unique' => self::PHONE_IN_USE]);
 
             if ($validator->fails()) {
                 return response()->json([
@@ -274,6 +277,17 @@ class UsersCotroller extends Controller
                     return response()->json($successResponse);
 
                 } catch (Exception $e) {
+                    if ($e instanceof UniqueConstraintViolationException && (
+                        str_contains($e->errorInfo[2] ?? '', 'users_phone_no_unique')
+                        || str_contains($e->errorInfo[2] ?? '', 'UNIQUE constraint failed: users.phone_no')
+                    )) {
+                        return response()->json([
+                            'message' => 'The submitted user data is invalid.',
+                            'errors' => ['phone_no' => [self::PHONE_IN_USE]],
+                            'statusCode' => 422,
+                        ], 422);
+                    }
+
                     return Helper::serverError($e);
                 }
 
