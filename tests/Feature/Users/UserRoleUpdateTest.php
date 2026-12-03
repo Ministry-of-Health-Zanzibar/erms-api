@@ -7,13 +7,18 @@ use App\Models\AuditActivity;
 use App\Models\User;
 use App\Models\UserRoleChange;
 use App\Services\UserRoleService;
+use Carbon\Carbon;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Mail\PendingMail;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Schema;
+use Mockery;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
+use Symfony\Component\Mailer\Exception\TransportException;
 use Tests\TestCase;
 
 class UserRoleUpdateTest extends TestCase
@@ -112,11 +117,67 @@ class UserRoleUpdateTest extends TestCase
 
         $this->postJson('/api/userAccounts', $this->payload(['email' => $email, 'phone_no' => '+255777000001']))
             ->assertOk()
-            ->assertJsonPath('statusCode', 201);
+            ->assertJsonPath('statusCode', 201)
+            ->assertJsonPath('credentials_emailed', true);
 
         $created = User::where('email', $email)->firstOrFail();
         $this->assertTrue($created->hasRole($this->newRole));
         Mail::assertSent(UserCredentialsMail::class);
+    }
+
+    public function test_registration_returns_credentials_when_the_mail_transport_is_unavailable(): void
+    {
+        $email = 'mail-failure@example.test';
+        $payload = $this->payload(['email' => $email, 'phone_no' => '+255777000001']);
+        $mailer = Mockery::mock(PendingMail::class);
+        $mailer->shouldReceive('send')->once()->with(Mockery::type(UserCredentialsMail::class))
+            ->andThrow(new TransportException('Connection refused'));
+        Mail::shouldReceive('to')->once()->with($email)->andReturn($mailer);
+
+        $response = $this->postJson('/api/userAccounts', $payload)
+            ->assertOk()
+            ->assertJsonPath('statusCode', 201)
+            ->assertJsonPath('credentials_emailed', false);
+
+        $created = User::where('email', $email)->firstOrFail();
+        $this->assertTrue($created->hasRole($this->newRole));
+        $this->assertTrue(Hash::check($response->json('password'), $created->password));
+        $this->postJson('/api/userAccounts', $payload)->assertUnprocessable();
+        $this->assertDatabaseCount('users', 3);
+    }
+
+    public function test_registration_rejects_under_eighteens_and_accepts_the_eighteenth_birthday(): void
+    {
+        Carbon::setTestNow('2026-10-09 12:00:00');
+        try {
+            Mail::fake();
+            $email = 'age-check@example.test';
+            $payload = $this->payload(['email' => $email, 'phone_no' => '+255777000001', 'date_of_birth' => '2008-10-10']);
+
+            $this->postJson('/api/userAccounts', $payload)->assertUnprocessable()
+                ->assertJsonPath('errors.date_of_birth.0', 'The user must be at least 18 years old.');
+            $this->assertDatabaseMissing('users', ['email' => $email]);
+            Mail::assertNothingSent();
+
+            $payload['date_of_birth'] = '2008-10-09';
+            $this->postJson('/api/userAccounts', $payload)->assertOk()->assertJsonPath('statusCode', 201);
+            $this->assertDatabaseHas('users', ['email' => $email, 'date_of_birth' => '2008-10-09']);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_registration_rolls_back_the_account_if_role_assignment_fails(): void
+    {
+        Mail::fake();
+        Schema::drop('user_role_changes');
+        $email = 'role-failure@example.test';
+
+        $this->postJson('/api/userAccounts', $this->payload(['email' => $email, 'phone_no' => '+255777000001']))
+            ->assertInternalServerError();
+
+        $this->assertDatabaseMissing('users', ['email' => $email]);
+        Mail::assertNothingSent();
     }
 
     public function test_update_saves_role_and_removes_stale_inherited_permissions(): void

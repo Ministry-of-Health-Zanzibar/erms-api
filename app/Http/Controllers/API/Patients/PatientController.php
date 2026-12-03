@@ -387,7 +387,7 @@ class PatientController extends Controller
             'date_of_birth' => ['required', 'string'],
             'gender' => ['required', 'string'],
             'phone' => ['nullable', 'string'],
-            'location_id' => ['nullable', 'string', 'exists:geographical_locations,location_id'],
+            'location_id' => ['required', 'string', 'exists:geographical_locations,location_id'],
             'job' => ['nullable', 'string'],
             'position' => ['nullable', 'string'],
 
@@ -537,7 +537,7 @@ class PatientController extends Controller
             'date_of_birth' => [$requirement, 'string'],
             'gender' => [$requirement, 'string'],
             'phone' => ['nullable', 'string', 'max:20'],
-            'location_id' => ['nullable', 'exists:geographical_locations,location_id'],
+            'location_id' => ['required', 'exists:geographical_locations,location_id'],
             'job' => ['nullable', 'string'],
             'position' => ['nullable', 'string'],
 
@@ -716,7 +716,7 @@ class PatientController extends Controller
             'date_of_birth' => ['required', 'string'],
             'gender' => ['required', 'string'],
             'phone' => ['nullable', 'string', 'max:20'],
-            'location_id' => ['nullable', 'exists:geographical_locations,location_id'],
+            'location_id' => ['required', 'exists:geographical_locations,location_id'],
             'job' => ['nullable', 'string'],
             'position' => ['nullable', 'string'],
 

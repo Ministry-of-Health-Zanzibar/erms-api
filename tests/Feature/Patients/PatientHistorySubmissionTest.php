@@ -67,7 +67,30 @@ class PatientHistorySubmissionTest extends TestCase
         $user = Mockery::mock(User::class)->makePartial();
         $user->forceFill(['id' => 1, 'first_name' => 'Hospital', 'last_name' => 'Doctor', 'is_blocked' => false]);
         $user->shouldReceive('can')->with('Create Patient History')->andReturn($allowed);
+        $user->shouldReceive('can')->with('Create Patient')->andReturn($allowed);
         $this->actingAs($user, 'sanctum');
+    }
+
+    public function test_registration_requires_a_location_on_all_patient_creation_routes(): void
+    {
+        Schema::create('geographical_locations', function (Blueprint $t): void {
+            $t->string('location_id')->primary();
+        });
+        $payload = [
+            'name' => 'New patient', 'date_of_birth' => '2010-01-01', 'gender' => 'Female',
+            'matibabu_card' => '123456789012', 'has_insurance' => false,
+            'case_type' => 'Emergency', 'reason_id' => 1,
+        ];
+
+        foreach (['/api/patients', '/api/patients/storePatientAndHistory', '/api/patients/register-with-auto-approval'] as $route) {
+            $this->postJson($route, $payload)->assertUnprocessable()
+                ->assertJsonValidationErrors('location_id');
+            $this->postJson($route, $payload + ['location_id' => 'unknown'])->assertUnprocessable()
+                ->assertJsonValidationErrors('location_id');
+        }
+
+        $this->assertDatabaseCount('patients', 1);
+        $this->assertDatabaseCount('patient_histories', 0);
     }
 
     public function test_add_history_enters_the_medical_board_queue_without_forging_approval(): void
