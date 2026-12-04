@@ -18,6 +18,7 @@ use Carbon\Carbon;
 use Illuminate\Support\Facades\Validator;
 use App\Support\Pagination;
 use App\Support\HospitalDoctorAccess;
+use App\Support\PatientVisibility;
 
 
 class ReferralController extends Controller
@@ -79,13 +80,6 @@ class ReferralController extends Controller
         $doctorAccess = app(HospitalDoctorAccess::class);
         $doctorHospitalIds = $doctorAccess->hospitalIds($user);
 
-        $dataEntryEmails = [
-            'medicalboard@mohz.go.tz',
-            'hospital@mohz.go.tz',
-            'mkurugenzi@mohz.go.tz',
-            'dguser@mohz.go.tz'
-        ];
-
         if (!$doctorAccess->canViewReferrals($user)) {
             return response([
                 'message' => 'Forbidden',
@@ -93,7 +87,6 @@ class ReferralController extends Controller
             ], 403);
         }
 
-        $isDataEntryUser = in_array($user->email, $dataEntryEmails);
         $canSeeAllReferralSources = $doctorHospitalIds !== null || $user->hasAnyRole([
             'ROLE DIRECTOR GENERAL',
             'ROLE DG',
@@ -107,23 +100,8 @@ class ReferralController extends Controller
         // every full referral and related model before grouping was expensive.
         $query = Referral::query()->where('status', '<>', 'Requested')->whereHas('patient');
 
-        // DG and administrators must be able to see referrals created from
-        // hospital/data-entry patients as well as referrals from other users.
-        // The old email-only check excluded the seeded `dg@mohz.go.tz` account
-        // and hid valid hospital referrals from DG.
         if (! $canSeeAllReferralSources) {
-            if ($isDataEntryUser) {
-                $query->whereHas('patient.creator', function ($q) use ($dataEntryEmails) {
-                    $q->whereIn('email', $dataEntryEmails);
-                });
-            } else {
-                $query->whereHas('patient.creator', function ($q) use ($dataEntryEmails) {
-                    $q->whereNotIn('email', $dataEntryEmails);
-                });
-            }
-        }
-
-        if (! $canSeeAllReferralSources) {
+            $query->whereHas('patient', fn ($patient) => PatientVisibility::apply($patient, $user, dataEntryQueue: true));
             $query->where('status', '<>', 'Pending');
         }
 
@@ -178,11 +156,7 @@ class ReferralController extends Controller
 
         foreach ([$virtualQuery, $boardedOutQuery] as $sourceQuery) {
             if (! $canSeeAllReferralSources) {
-                $sourceQuery->whereHas('patient.creator', function ($q) use ($dataEntryEmails, $isDataEntryUser) {
-                    $isDataEntryUser
-                        ? $q->whereIn('email', $dataEntryEmails)
-                        : $q->whereNotIn('email', $dataEntryEmails);
-                });
+                $sourceQuery->whereHas('patient', fn ($patient) => PatientVisibility::apply($patient, $user, dataEntryQueue: true));
             }
 
             if ($search !== '') {

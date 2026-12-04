@@ -16,6 +16,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Validator;
 use App\Support\Pagination;
+use App\Support\PatientVisibility;
 use App\Support\SuperAdminAccess;
 
 class PatientController extends Controller
@@ -93,16 +94,6 @@ class PatientController extends Controller
             ], 403);
         }
 
-        // Orodha ya emails za Data Entry
-        $dataEntryEmails = [
-            'medicalboard@mohz.go.tz',
-            'hospital@mohz.go.tz',
-            'mkurugenzi@mohz.go.tz',
-            'dguser@mohz.go.tz',
-        ];
-
-        $isDataEntryUser = in_array($user->email, $dataEntryEmails);
-
         // Mahusiano (Relations)
         $relations = [
             'patientList',
@@ -146,20 +137,7 @@ class PatientController extends Controller
         if ($user->hasAnyRole(['ROLE ADMIN'])) {
             $query->withTrashed();
         }
-        /**
-         * 2. KAMA NI DATA ENTRY: Anaona data za timu nzima ya Data Entry
-         */
-        elseif ($isDataEntryUser) {
-            $query->whereHas('creator', function ($q) use ($dataEntryEmails) {
-                $q->whereIn('email', $dataEntryEmails);
-            });
-        }
-        /**
-         * 3. KAMA NI HOSPITAL USER WA KAWAIDA: Anaona zake tu
-         */
-        elseif ($user->hasAnyRole(['ROLE HOSPITAL USER', 'ROLE MEDICAL BOARD MEMBER'])) {
-            $query->where('created_by', $user->id);
-        }
+        PatientVisibility::apply($query, $user, dataEntryQueue: true);
 
         $search = trim((string) $request->input('search', ''));
         if ($search !== '') {
@@ -201,14 +179,6 @@ class PatientController extends Controller
     {
         $user = auth()->user();
 
-        // Orodha ya emails za data entry
-        $dataEntryEmails = [
-            'medicalboard@mohz.go.tz',
-            'hospital@mohz.go.tz',
-            'mkurugenzi@mohz.go.tz',
-            'dguser@mohz.go.tz',
-        ];
-
         if (
             ! SuperAdminAccess::allowed($user) &&
             ! $user->canAny(['View Patient', 'View History'])
@@ -217,8 +187,6 @@ class PatientController extends Controller
         }
 
         $isMkurugenzi = $user->hasRole('ROLE MKURUGENZI TIBA');
-        $isDataEntryUser = in_array($user->email, $dataEntryEmails);
-        $isSuperAdmin = SuperAdminAccess::allowed($user);
 
         // Resolve the latest history once and join it to the patient list.
         // The previous correlated subquery was repeated in the filter and
@@ -242,17 +210,7 @@ class PatientController extends Controller
             })
             ->whereHas('patientHistories');
 
-        // --- LOGIC MPYA YA KUTENGANISHA DATA ---
-        if ($isSuperAdmin) {
-            // Super Admin must be able to review every patient history,
-            // including records created by hospital and medical-board users.
-        } elseif ($isDataEntryUser) {
-            // Data Entry Users wanaona tu data zilizoundwa na wenzao
-            $query->whereIn('users.email', $dataEntryEmails);
-        } else {
-            // Real Users hawaoni data za Data Entry Users
-            $query->whereNotIn('users.email', $dataEntryEmails);
-        }
+        PatientVisibility::apply($query, $user, dataEntryQueue: true);
 
         $search = trim((string) $request->input('search', ''));
         if ($search !== '') {
@@ -1049,7 +1007,7 @@ class PatientController extends Controller
         try {
             // 1. Eager Load kila kitu.
             // Tunatumia latest('patient_histories_id') kupata ya mwisho kuingizwa.
-            $patient = \App\Models\Patient::with([
+            $query = Patient::with([
                 'insurance',
                 'patientFiles',
                 'geographicalLocation',
@@ -1058,7 +1016,12 @@ class PatientController extends Controller
                         ->with(['diagnoses', 'reason'])
                         ->limit(1);
                 },
-            ])->findOrFail($patient_id);
+            ]);
+            PatientVisibility::apply($query, $user);
+            $patient = $query->find($patient_id);
+            if (! $patient) {
+                return response()->json(['message' => 'Patient not found', 'statusCode' => 404], 404);
+            }
 
             // Kuchukua historia ya kwanza (ambayo ni latest kutokana na query hapo juu)
             $history = $patient->patientHistories->first();
@@ -1173,7 +1136,7 @@ class PatientController extends Controller
             ], 403);
         }
 
-        $patient = Patient::with([
+        $query = Patient::with([
             'patientList',          // patient list info
             'files',                // all patient files
             'insurances',
@@ -1181,10 +1144,11 @@ class PatientController extends Controller
             'referrals.reason',     // referrals + reason
             'referrals.hospital',   // referrals + hospital
             'referrals.creator',    // referral created by user
-        ])->where('patient_id', (int) $id)
-            ->get();
+        ])->where('patient_id', (int) $id);
+        PatientVisibility::apply($query, $user);
+        $patient = $query->get();
 
-        if (! $patient) {
+        if ($patient->isEmpty()) {
             return response([
                 'message' => 'Patient not found',
                 'statusCode' => 404,
@@ -1582,6 +1546,7 @@ class PatientController extends Controller
                         $referralQuery->whereIn('status', ['Cancelled', 'Expired', 'Closed', 'Pending']);
                     });
             });
+        PatientVisibility::apply($query, $user);
 
         $search = trim((string) $request->input('search', ''));
         if ($search !== '') {
@@ -1698,12 +1663,14 @@ class PatientController extends Controller
             ], 403);
         }
 
-        $patient = Patient::with([
+        $query = Patient::with([
             'patientHistories' => function ($q) {
                 $q->latest();
             },
             'patientHistories.reason',
-        ])->where('patient_id', $patient_id)->first();
+        ])->where('patient_id', $patient_id);
+        PatientVisibility::apply($query, $user);
+        $patient = $query->first();
 
         if (! $patient) {
             return response()->json([

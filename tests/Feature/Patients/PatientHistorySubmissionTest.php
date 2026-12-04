@@ -124,4 +124,123 @@ class PatientHistorySubmissionTest extends TestCase
         $this->login(false);
         $this->postJson('/api/patient-histories', ['patient_id' => 1, 'reason_id' => 1])->assertForbidden();
     }
+
+    public function test_regular_users_see_own_hospital_and_data_entry_patients(): void
+    {
+        $this->seedPatientVisibilityRecords();
+
+        foreach ([1 => [1, 2, 4, 5], 3 => [3, 4, 5], 6 => [4, 5, 6]] as $viewer => $expected) {
+            $this->loginPatientViewer($viewer);
+            $rows = $this->getJson('/api/patients?summary=1')->assertOk()->assertJsonCount(count($expected), 'data')->json('data');
+            $this->assertEqualsCanonicalizing($expected, array_column($rows, 'patient_id'));
+        }
+
+        $this->loginPatientViewer(1);
+        $this->getJson('/api/patients?summary=1&search=Data')->assertOk()->assertJsonCount(2, 'data');
+        $this->getJson('/api/patients?summary=1&search=Other')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson('/api/patients/3')->assertNotFound();
+
+        $this->loginPatientViewer(4, email: 'hospital@mohz.go.tz');
+        $this->getJson('/api/patients?summary=1')->assertOk()
+            ->assertJsonCount(1, 'data')->assertJsonPath('data.0.patient_id', 4);
+
+        $this->loginPatientViewer(1, allowed: false);
+        $this->getJson('/api/patients?summary=1')->assertForbidden();
+    }
+
+    public function test_patient_history_and_board_queue_keep_visibility_and_stage_filters(): void
+    {
+        $this->seedPatientVisibilityRecords();
+        $this->loginPatientViewer(1);
+
+        $histories = $this->getJson('/api/patientsHistories')->assertOk()->json('data');
+        $this->assertEqualsCanonicalizing([1, 2, 4, 5], array_column($histories, 'patient_id'));
+        $this->getJson('/api/patients/histories/5')->assertOk()->assertJsonPath('data.patient.patient_id', 5);
+        $this->getJson('/api/patients/histories/3')->assertNotFound();
+        $this->getJson('/api/patient-histories/3')->assertNotFound();
+
+        $ready = $this->getJson('/api/patient-histories/allowed-to-assign/patients')->assertOk()->json('data');
+        $this->assertEqualsCanonicalizing([1, 2, 4], array_column($ready, 'patient_id'));
+
+        $this->loginPatientViewer(1, 'ROLE MEDICAL BOARD MEMBER');
+        $board = $this->getJson('/api/patient-histories/allowed-to-assign/patients')->assertOk()->json('data');
+        $this->assertEqualsCanonicalizing([1, 2, 3, 4, 6], array_column($board, 'patient_id'));
+    }
+
+    private function loginPatientViewer(
+        int $id,
+        string $role = 'ROLE HOSPITAL USER',
+        bool $allowed = true,
+        string $email = 'viewer@example.test',
+    ): void {
+        $user = Mockery::mock(User::class)->makePartial();
+        $user->forceFill(['id' => $id, 'email' => $email, 'is_blocked' => false]);
+        $user->shouldReceive('hasAnyRole')->andReturnUsing(fn (array $roles) => in_array($role, $roles, true));
+        $user->shouldReceive('hasRole')->andReturnUsing(fn (string $name) => $name === $role);
+        $user->shouldReceive('can')->withAnyArgs()->andReturn($allowed);
+        $user->shouldReceive('canAny')->withAnyArgs()->andReturn($allowed);
+        $this->actingAs($user, 'sanctum');
+    }
+
+    private function seedPatientVisibilityRecords(): void
+    {
+        Schema::table('patients', function (Blueprint $t): void {
+            $t->unsignedBigInteger('created_by')->nullable();
+            $t->string('location_id')->nullable();
+            foreach (['matibabu_card', 'zan_id', 'date_of_birth', 'gender', 'phone', 'position', 'job'] as $column) {
+                $t->string($column)->nullable();
+            }
+            $t->timestamps();
+        });
+        Schema::create('geographical_locations', function (Blueprint $t): void {
+            $t->string('location_id')->primary();
+            $t->string('location_name');
+        });
+        Schema::create('users', function (Blueprint $t): void {
+            $t->id();
+            $t->string('email');
+            $t->softDeletes();
+        });
+        Schema::create('hospitals', function (Blueprint $t): void {
+            $t->bigIncrements('hospital_id');
+            $t->string('hospital_name');
+            $t->softDeletes();
+        });
+        Schema::create('hospital_user', function (Blueprint $t): void {
+            $t->unsignedBigInteger('user_id');
+            $t->unsignedBigInteger('hospital_id');
+            $t->string('role')->nullable();
+        });
+
+        DB::table('hospitals')->insert([
+            ['hospital_id' => 1, 'hospital_name' => 'Hospital One'],
+            ['hospital_id' => 2, 'hospital_name' => 'Hospital Two'],
+        ]);
+        DB::table('hospital_user')->insert([
+            ['user_id' => 1, 'hospital_id' => 1],
+            ['user_id' => 2, 'hospital_id' => 1],
+            ['user_id' => 3, 'hospital_id' => 2],
+            ['user_id' => 4, 'hospital_id' => 1],
+        ]);
+        DB::table('patients')->where('patient_id', 1)->update(['created_by' => 1]);
+        foreach ([
+            1 => ['Own patient', 'owner@example.test'],
+            2 => ['Same facility', 'colleague@example.test'],
+            3 => ['Other facility', 'elsewhere@example.test'],
+            4 => ['Data Entry assigned', 'hospital@mohz.go.tz'],
+            5 => ['Data Entry unassigned', 'medicalboard@mohz.go.tz'],
+            6 => ['Unassigned owner', 'unassigned@example.test'],
+        ] as $id => [$name, $email]) {
+            DB::table('users')->insert(['id' => $id, 'email' => $email, 'deleted_at' => $id === 5 ? now() : null]);
+            if ($id !== 1) {
+                DB::table('patients')->insert(['patient_id' => $id, 'name' => $name, 'created_by' => $id]);
+            }
+            DB::table('patient_histories')->insert([
+                'patient_histories_id' => $id,
+                'patient_id' => $id,
+                'reason_id' => 1,
+                'status' => $id === 5 ? 'confirmed' : 'reviewed',
+            ]);
+        }
+    }
 }
