@@ -17,6 +17,7 @@ use Illuminate\Support\Facades\Validator;
 use App\Services\PatientHistoryWorkflowService;
 use App\Services\ReasonResolver;
 use App\Support\Pagination;
+use App\Support\PatientVisibility;
 use App\Support\SuperAdminAccess;
 
 /**
@@ -99,6 +100,7 @@ class PatientHistoryController extends Controller
 
         $search = trim((string) $request->input('search', ''));
         $histories = PatientHistory::with('patient.geographicalLocation', 'diagnoses', 'reason')
+            ->whereHas('patient', fn ($patient) => PatientVisibility::apply($patient->withTrashed(), $user))
             ->when($search !== '', function ($query) use ($search): void {
                 $term = mb_strtolower($search);
                 $query->whereHas('patient', function ($patientQuery) use ($term): void {
@@ -187,15 +189,6 @@ class PatientHistoryController extends Controller
             return response()->json(['message' => 'Forbidden', 'statusCode' => 403], 403);
         }
 
-        // Orodha ya emails za data entry
-        $dataEntryEmails = [
-            'medicalboard@mohz.go.tz',
-            'hospital@mohz.go.tz',
-            'mkurugenzi@mohz.go.tz',
-            'dguser@mohz.go.tz',
-        ];
-
-        $isDataEntryUser = in_array($user->email, $dataEntryEmails);
         $patientListId = $request->input('patient_list_id');
 
         $query = Patient::query()
@@ -210,18 +203,7 @@ class PatientHistoryController extends Controller
                 });
             });
 
-        // --- LOGIC YA KUTENGANISHA DATA (Kama ulivyoomba) ---
-        if ($isDataEntryUser) {
-            // Data Entry anaona tu wagonjwa walioingizwa na timu ya Data Entry
-            $query->whereHas('creator', function ($q) use ($dataEntryEmails) {
-                $q->whereIn('email', $dataEntryEmails);
-            });
-        } else {
-            // Real Users hawaoni data za Data Entry
-            $query->whereHas('creator', function ($q) use ($dataEntryEmails) {
-                $q->whereNotIn('email', $dataEntryEmails);
-            });
-        }
+        PatientVisibility::apply($query, $user, dataEntryQueue: true);
 
         $search = trim((string) $request->input('search', ''));
         if ($search !== '') {
@@ -551,6 +533,7 @@ class PatientHistoryController extends Controller
             'boardReason',
         ])
             ->where('patient_histories_id', $id)
+            ->whereHas('patient', fn ($patient) => PatientVisibility::apply($patient->withTrashed(), $user))
             ->first();
 
         if (! $history) {
