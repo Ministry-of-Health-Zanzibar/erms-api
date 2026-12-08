@@ -132,16 +132,23 @@ class UsersCotroller extends Controller
                 'hospitals.hospital_name as hospital',
             );
 
-        if ($isAdmin) {
-            $query->where('users.created_by', Auth::id());
-        } elseif ($isNational) {
-            $query->where('users.created_by', Auth::id())
-                ->where('roles.name', '!=', 'ROLE NATIONAL')
-                ->where('model_has_roles.role_id', '!=', 1);
-        } elseif ($isAccountant) {
-            $query->where('users.created_by', 2)
-                ->where('roles.name', '!=', 'ROLE NATIONAL')
-                ->where('model_has_roles.role_id', '!=', 1);
+        if (! $actor->hasAnyRole(['ROLE SUPER ADMIN', 'ROLE SUPERADMIN'])) {
+            if ($actor->hasRole('ROLE ADMIN')) {
+                $adminCreatorIds = DB::table('model_has_roles')
+                    ->join('roles', 'roles.id', '=', 'model_has_roles.role_id')
+                    ->where('model_has_roles.model_type', User::class)
+                    ->where('roles.name', 'ROLE ADMIN')
+                    ->select('model_has_roles.model_id');
+                $query->whereIn('users.created_by', $adminCreatorIds);
+            } elseif ($isNational) {
+                $query->where('users.created_by', Auth::id())
+                    ->where('roles.name', '!=', 'ROLE NATIONAL')
+                    ->where('model_has_roles.role_id', '!=', 1);
+            } elseif ($isAccountant) {
+                $query->where('users.created_by', 2)
+                    ->where('roles.name', '!=', 'ROLE NATIONAL')
+                    ->where('model_has_roles.role_id', '!=', 1);
+            }
         }
 
         $search = trim((string) $request->input('search', ''));
@@ -681,7 +688,7 @@ class UsersCotroller extends Controller
     /**
      * @OA\Post(
      *     path="/api/users/{userId}/assign-hospital",
-     *     summary="Assign a hospital to a user",
+     *     summary="Assign a hospital and hospital role to a user",
      *     tags={"userAccounts"},
      *
      *     @OA\Parameter(
@@ -705,12 +712,8 @@ class UsersCotroller extends Controller
      *                 example=9,
      *                 description="ID of the hospital to assign"
      *             ),
-     *             @OA\Property(
-     *                 property="role",
-     *                 type="string",
-     *                 example="doctor",
-     *                 description="Role of the user in the hospital"
-     *             )
+     *             @OA\Property(property="hospital_role_id", type="integer", example=3, description="Existing hospital role to assign"),
+     *             @OA\Property(property="new_role", type="string", example="Cardiologist", description="Create and assign a role when no existing hospital_role_id is selected")
      *         )
      *     ),
      *
@@ -722,20 +725,10 @@ class UsersCotroller extends Controller
      *             type="object",
      *
      *             @OA\Property(property="message", type="string", example="Hospital assigned successfully"),
-     *             @OA\Property(property="data", type="array",
-     *
-     *                 @OA\Items(
-     *                     type="object",
-     *
-     *                     @OA\Property(property="hospital_id", type="integer", example=9),
-     *                     @OA\Property(property="hospital_name", type="string", example="City Hospital"),
-     *                     @OA\Property(property="pivot", type="object",
-     *                         @OA\Property(property="role", type="string", example="doctor"),
-     *                         @OA\Property(property="assigned_by", type="integer", example=1),
-     *                         @OA\Property(property="created_at", type="string", example="2025-12-30 12:00:00"),
-     *                         @OA\Property(property="updated_at", type="string", example="2025-12-30 12:00:00")
-     *                     )
-     *                 )
+     *             @OA\Property(property="data", type="object",
+     *                 @OA\Property(property="hospital_id", type="integer", example=9),
+     *                 @OA\Property(property="hospital_role_id", type="integer", example=3),
+     *                 @OA\Property(property="hospital_role", type="string", example="Cardiologist")
      *             ),
      *             @OA\Property(property="statusCode", type="integer", example=200)
      *         )
@@ -779,44 +772,6 @@ class UsersCotroller extends Controller
      */
     public function assignHospital(Request $request, $userId)
     {
-        // Only admins or users with permission can assign hospitals
-        if (! auth()->user()->hasRole('ROLE ADMIN') && ! auth()->user()->can('Assign Hospital')) {
-            return response()->json([
-                'message' => 'Unauthorized',
-                'statusCode' => 401,
-            ], 401);
-        }
-
-        $user = User::findOrFail($userId);
-
-        $validator = Validator::make($request->all(), [
-            'hospital_id' => 'required|exists:hospitals,hospital_id',
-            'role' => 'nullable|string',
-        ]);
-
-        if ($validator->fails()) {
-            return response()->json([
-                'message' => 'Validation Error',
-                'errors' => $validator->errors(),
-                'statusCode' => 422,
-            ], 422);
-        }
-
-        try {
-            // Attach hospital without removing existing ones
-            $user->hospitals()->attach($request->hospital_id, [
-                'role' => $request->role ?? 'staff',
-                'assigned_by' => auth()->id(),
-            ]);
-
-            return response()->json([
-                'message' => 'Hospital assigned successfully',
-                'data' => $user->hospitals()->get(),
-                'statusCode' => 200,
-            ]);
-
-        } catch (Exception $e) {
-            return Helper::serverError($e, 'Failed to assign hospital');
-        }
+        return app(HospitalAssignmentController::class)->assign($request, (int) $userId);
     }
 }

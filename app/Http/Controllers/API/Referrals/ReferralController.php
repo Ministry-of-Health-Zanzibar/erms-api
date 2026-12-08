@@ -9,6 +9,7 @@ use App\Models\Hospital;
 use App\Models\Referral;
 use App\Models\Bill;
 use App\Models\Payment;
+use App\Models\TelemedicineRequest;
 use App\Services\ConfirmedHospitalChangeService;
 use DB;
 use Illuminate\Http\Request;
@@ -19,6 +20,7 @@ use Illuminate\Support\Facades\Validator;
 use App\Support\Pagination;
 use App\Support\HospitalDoctorAccess;
 use App\Support\PatientVisibility;
+use App\Support\TelemedicineAccess;
 
 
 class ReferralController extends Controller
@@ -80,25 +82,34 @@ class ReferralController extends Controller
         $doctorAccess = app(HospitalDoctorAccess::class);
         $doctorHospitalIds = $doctorAccess->hospitalIds($user);
 
-        if (!$doctorAccess->canViewReferrals($user)) {
+        $telemedicineFollowUpQueue = $request->boolean('telemedicine_only');
+        $telemedicineCoordinator = TelemedicineAccess::isCoordinator($user);
+
+        if (!$doctorAccess->canViewReferrals($user)
+            && ! ($telemedicineFollowUpQueue && $telemedicineCoordinator)) {
             return response([
                 'message' => 'Forbidden',
                 'statusCode' => 403
             ], 403);
         }
 
-        $canSeeAllReferralSources = $doctorHospitalIds !== null || $user->hasAnyRole([
-            'ROLE DIRECTOR GENERAL',
-            'ROLE DG',
-            'ROLE ADMIN',
-            'ROLE SUPER ADMIN',
-            'ROLE SUPERADMIN',
-        ]);
+        $canSeeAllReferralSources = $doctorHospitalIds !== null
+            || $user->can('View Referral')
+            || ($telemedicineFollowUpQueue && $telemedicineCoordinator);
 
         // Build a small candidate query first. The list is grouped by
         // referral_number and also contains virtual history rows, so loading
         // every full referral and related model before grouping was expensive.
         $query = Referral::query()->where('status', '<>', 'Requested')->whereHas('patient');
+
+        if ($telemedicineFollowUpQueue) {
+            $query->where(function ($linked) {
+                $linked->whereNotNull('telemedicine_request_id')
+                    ->orWhereHas('patientHistory.telemedicineRequests', function ($requests): void {
+                        $requests->whereIn('origin', ['legacy', 'patient_history_workflow', 'hospital_follow_up']);
+                    });
+            });
+        }
 
         if (! $canSeeAllReferralSources) {
             $query->whereHas('patient', fn ($patient) => PatientVisibility::apply($patient, $user, dataEntryQueue: true));
@@ -186,7 +197,7 @@ class ReferralController extends Controller
                 : $boardedOutQuery->whereRaw('1 = 0');
         }
 
-        if ($request->boolean('has_followup')) {
+        if ($request->boolean('has_followup') || $telemedicineFollowUpQueue) {
             $virtualQuery->whereRaw('1 = 0');
             $boardedOutQuery->whereRaw('1 = 0');
         }
@@ -261,7 +272,11 @@ class ReferralController extends Controller
         |--------------------------------------------------------------------------
         */
         $caseIds = $allReferrals->pluck('patient_histories_id')->filter()->unique();
-        $caseHistories = PatientHistory::whereIn('patient_histories_id', $caseIds)
+        $caseHistories = PatientHistory::with(['telemedicineRequests' => function ($requests): void {
+                $requests->whereIn('origin', ['legacy', 'patient_history_workflow', 'hospital_follow_up'])
+                    ->select(['telemedicine_request_id', 'patient_histories_id', 'origin']);
+            }])
+            ->whereIn('patient_histories_id', $caseIds)
             ->get()
             ->keyBy('patient_histories_id');
 
@@ -333,6 +348,8 @@ class ReferralController extends Controller
                 $groupHasFollowUp = $group->contains(function ($ref) {
                     return (bool) $ref->has_followup;
                 });
+                $telemedicineLinked = $group->contains(fn ($ref) => ! empty($ref->telemedicine_request_id))
+                    || $history?->telemedicineRequests?->isNotEmpty();
 
                 $referralLetter = $group
                     ->map(fn ($ref) => $ref->referralLetters)
@@ -352,6 +369,7 @@ class ReferralController extends Controller
                     'case_status_label' => $history?->status_tracking['label'] ?? 'Case link needs review',
                     'case_link_resolved' => $history !== null,
                     'record_type' => 'referral',
+                    'telemedicine_linked' => (bool) $telemedicineLinked,
                     'hospitals' => $group->pluck('hospital')
                         ->unique('hospital_id')
                         ->values(),
@@ -369,7 +387,7 @@ class ReferralController extends Controller
                         'last_printed_language' => $referralLetter->last_printed_language,
                     ] : null,
 
-                    'referrals' => $group->map(function ($ref) {
+                    'referrals' => $group->map(function ($ref) use ($history) {
                         // ✅ Angalia kama rufaa hii mahususi ya hospitali hii ina follow-up
                         $singleRefHasFollowUp = (bool) $ref->has_followup;
 
@@ -382,6 +400,7 @@ class ReferralController extends Controller
                             'created_at' => $ref->created_at,
                             // ✅ IMEONGEZWA: Ndani ya list ya rufaa za kila hospitali
                             'has_followup' => $singleRefHasFollowUp, 
+                            'telemedicine_linked' => ! empty($ref->telemedicine_request_id) || (bool) $history?->telemedicineRequests?->isNotEmpty(),
                         ];
                     })->values(),
                     'has_pending' => $caseStatus !== 'BoardedOut'
@@ -1340,6 +1359,12 @@ class ReferralController extends Controller
         $referral = Referral::create([
             'patient_id'       => $request['patient_id'],
             'patient_histories_id' => $history->patient_histories_id,
+            'telemedicine_request_id' => $history->telemedicineRequests()
+                ->whereIn('origin', ['legacy', 'patient_history_workflow', 'hospital_follow_up'])
+                ->whereHas('reports')
+                ->whereNotIn('status', ['cancelled'])
+                ->latest('telemedicine_request_id')
+                ->value('telemedicine_request_id'),
             'reason_id'        => $request['reason_id'],
             'status'           => 'Pending',
             'referral_number'  => $referralNumber,
@@ -1546,7 +1571,9 @@ class ReferralController extends Controller
         $doctorAccess = app(HospitalDoctorAccess::class);
         $doctorHospitalIds = $doctorAccess->hospitalIds($user);
 
-        if (!$doctorAccess->canViewReferrals($user)) {
+        if (! $doctorAccess->canViewReferrals($user)
+            && (! TelemedicineAccess::isCoordinator($user)
+                || ! $this->isTelemedicineLinkedReferral(Referral::find($id)))) {
             return response()->json([
                 'message' => 'Forbidden',
                 'statusCode' => 403
@@ -1826,6 +1853,9 @@ class ReferralController extends Controller
             'hospital' => $original->hospital,
             'status' => $original->status,
         ] : null;
+        $referral->telemedicine_linked = $this->isTelemedicineLinkedReferral(
+            $type === 'referral' ? Referral::find($id) : ($latestReferral ?? null),
+        );
 
         /**
          * ===================================
@@ -1880,7 +1910,9 @@ class ReferralController extends Controller
         $doctorAccess = app(HospitalDoctorAccess::class);
         $doctorHospitalIds = $doctorAccess->hospitalIds($user);
 
-        if (! $doctorAccess->canViewReferrals($user)) {
+        if (! $doctorAccess->canViewReferrals($user)
+            && (! TelemedicineAccess::isCoordinator($user)
+                || ! $this->isTelemedicineLinkedReferral(Referral::find($id)))) {
             return response([
                 'message' => 'Forbidden',
                 'statusCode' => 403
@@ -2005,6 +2037,7 @@ class ReferralController extends Controller
                 'referral_id'        => $r->referral_id,
                 'parent_referral_id' => $r->parent_referral_id,
                 'patient_histories_id' => $r->patient_histories_id,
+                'telemedicine_linked' => $this->isTelemedicineLinkedReferral($r),
                 'hospital_id'        => $r->hospital_id,
                 'hospital'           => $r->hospital,
                 'status'             => $r->status,
@@ -2021,6 +2054,7 @@ class ReferralController extends Controller
             'hospitals'        => $hospitals,
             'referrals'        => $referralArr,
             'hospital_letters' => $letters,
+            'telemedicine_linked' => $this->isTelemedicineLinkedReferral($referrals->first()),
         ];
 
         return response()->json([
@@ -2126,7 +2160,14 @@ class ReferralController extends Controller
         ]);
 
         $referral = DB::transaction(function () use ($id, $data): Referral {
+            $historyId = Referral::query()->whereKey($id)->value('patient_histories_id');
+            if ($historyId) {
+                PatientHistory::query()->whereKey($historyId)->lockForUpdate()->first();
+            }
             $referral = Referral::query()->lockForUpdate()->findOrFail($id);
+            if (! empty($data['hospital_id']) && $this->hasPendingTelemedicineRequest($referral->patient_histories_id)) {
+                abort(409, 'The telemedicine result must be released before choosing a hospital for this referral.');
+            }
             $hospitalId = $data['hospital_id'] ?? null;
             if ($referral->status === 'Confirmed') {
                 if (array_key_exists('hospital_id', $data)) {
@@ -2174,7 +2215,14 @@ class ReferralController extends Controller
         ]);
 
         $referral = DB::transaction(function () use ($id, $data): Referral {
+            $historyId = Referral::query()->whereKey($id)->value('patient_histories_id');
+            if ($historyId) {
+                PatientHistory::query()->whereKey($historyId)->lockForUpdate()->first();
+            }
             $referral = Referral::query()->lockForUpdate()->findOrFail($id);
+            if ($this->hasPendingTelemedicineRequest($referral->patient_histories_id)) {
+                abort(409, 'The telemedicine result must be released before confirming this referral or choosing a hospital.');
+            }
             if ($referral->status === 'Confirmed') {
                 abort_if((int) $data['hospital_id'] !== (int) $referral->hospital_id, 409, 'Use Change confirmed hospital for this referral.');
 
@@ -2202,6 +2250,40 @@ class ReferralController extends Controller
                 'statusCode' => 500,
             ], 500);
         }
+    }
+
+    private function isTelemedicineLinkedReferral(?Referral $referral): bool
+    {
+        if (! $referral) {
+            return false;
+        }
+
+        if ($referral->telemedicine_request_id) {
+            return true;
+        }
+
+        return $referral->patient_histories_id
+            && TelemedicineRequest::query()
+                ->where('patient_histories_id', $referral->patient_histories_id)
+                ->whereIn('origin', ['legacy', 'patient_history_workflow', 'hospital_follow_up'])
+                ->exists();
+    }
+
+    private function hasPendingTelemedicineRequest(?int $patientHistoryId): bool
+    {
+        return $patientHistoryId !== null
+            && TelemedicineRequest::query()
+                ->where('patient_histories_id', $patientHistoryId)
+                ->whereIn('origin', ['legacy', 'patient_history_workflow', 'hospital_follow_up'])
+                ->whereIn('status', [
+                    'registered',
+                    'awaiting_bill_verification',
+                    'awaiting_coordinator',
+                    'appointment_requested',
+                    'appointment_confirmed',
+                    'report_available',
+                ])
+                ->exists();
     }
 
     public function changeConfirmedHospital(Request $request, int $id, ConfirmedHospitalChangeService $hospitalChange)

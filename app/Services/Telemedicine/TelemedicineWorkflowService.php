@@ -20,11 +20,18 @@ final class TelemedicineWorkflowService
     public const TYPE_FOLLOW_UP = 'follow_up';
     public const TYPE_NEW_CONSULTATION = 'new_consultation';
 
+    public const ORIGIN_LEGACY = 'legacy';
+    public const ORIGIN_PATIENT_HISTORY = 'patient_history_workflow';
+    public const ORIGIN_HOSPITAL_FOLLOW_UP = 'hospital_follow_up';
+
     public const STATUS_REGISTERED = 'registered';
     public const STATUS_AWAITING_BILL_VERIFICATION = 'awaiting_bill_verification';
+    public const STATUS_AWAITING_COORDINATOR = 'awaiting_coordinator';
     public const STATUS_APPOINTMENT_REQUESTED = 'appointment_requested';
     public const STATUS_APPOINTMENT_CONFIRMED = 'appointment_confirmed';
     public const STATUS_REPORT_AVAILABLE = 'report_available';
+    public const STATUS_RETURNED_TO_HISTORY = 'returned_to_patient_history';
+    public const STATUS_FOLLOW_UP_COMPLETE = 'follow_up_complete';
     public const STATUS_REFERRED = 'referred';
     public const STATUS_CLOSED = 'closed';
     public const STATUS_CANCELLED = 'cancelled';
@@ -36,17 +43,21 @@ final class TelemedicineWorkflowService
     private const ACTIVE_STATUSES = [
         self::STATUS_REGISTERED,
         self::STATUS_AWAITING_BILL_VERIFICATION,
+        self::STATUS_AWAITING_COORDINATOR,
         self::STATUS_APPOINTMENT_REQUESTED,
         self::STATUS_APPOINTMENT_CONFIRMED,
         self::STATUS_REPORT_AVAILABLE,
     ];
 
     private const TRANSITIONS = [
-        self::STATUS_REGISTERED => [self::STATUS_AWAITING_BILL_VERIFICATION, self::STATUS_APPOINTMENT_REQUESTED, self::STATUS_CANCELLED],
+        self::STATUS_REGISTERED => [self::STATUS_AWAITING_BILL_VERIFICATION, self::STATUS_AWAITING_COORDINATOR, self::STATUS_APPOINTMENT_REQUESTED, self::STATUS_CANCELLED],
         self::STATUS_AWAITING_BILL_VERIFICATION => [self::STATUS_APPOINTMENT_REQUESTED, self::STATUS_CANCELLED],
+        self::STATUS_AWAITING_COORDINATOR => [self::STATUS_APPOINTMENT_CONFIRMED, self::STATUS_CANCELLED],
         self::STATUS_APPOINTMENT_REQUESTED => [self::STATUS_APPOINTMENT_CONFIRMED, self::STATUS_CANCELLED],
         self::STATUS_APPOINTMENT_CONFIRMED => [self::STATUS_APPOINTMENT_REQUESTED, self::STATUS_REPORT_AVAILABLE, self::STATUS_CANCELLED],
-        self::STATUS_REPORT_AVAILABLE => [self::STATUS_REFERRED, self::STATUS_CLOSED, self::STATUS_CANCELLED],
+        self::STATUS_REPORT_AVAILABLE => [self::STATUS_REFERRED, self::STATUS_CLOSED, self::STATUS_RETURNED_TO_HISTORY, self::STATUS_FOLLOW_UP_COMPLETE, self::STATUS_CANCELLED],
+        self::STATUS_RETURNED_TO_HISTORY => [],
+        self::STATUS_FOLLOW_UP_COMPLETE => [],
         self::STATUS_REFERRED => [],
         self::STATUS_CLOSED => [],
         self::STATUS_CANCELLED => [],
@@ -62,6 +73,7 @@ final class TelemedicineWorkflowService
         $request = TelemedicineRequest::create([
             ...$data,
             'reference' => $this->generateReference(),
+            'origin' => $data['origin'] ?? self::ORIGIN_LEGACY,
             'status' => $data['status'] ?? self::STATUS_AWAITING_BILL_VERIFICATION,
             'created_by' => $actor->getKey(),
         ]);
@@ -72,7 +84,7 @@ final class TelemedicineWorkflowService
             null,
             $request->status,
             $actor,
-            ['request_type' => $request->request_type],
+            ['request_type' => $request->request_type, 'origin' => $request->origin],
         );
 
         return $request;
@@ -129,6 +141,43 @@ final class TelemedicineWorkflowService
         foreach ($officers as $officer) {
             $this->sendConversationNotification($request, $sender, $officer, $message);
         }
+    }
+
+    public function notifyCoordinators(TelemedicineRequest $request, User $sender): void
+    {
+        $coordinators = User::query()
+            ->whereHas('roles', fn ($roles) => $roles->where('name', 'ROLE TELEMEDICINE COORDINATOR'))
+            ->orWhereHas('hospitalRoles', fn ($roles) => $roles->whereRaw('LOWER(hospital_roles.name) LIKE ?', ['%coordinator%']))
+            ->get()
+            ->unique('id');
+
+        $message = sprintf(
+            'Telemedicine request %s for %s is waiting for coordinator scheduling.',
+            $request->reference,
+            $request->patient?->name ?: 'the patient',
+        );
+
+        foreach ($coordinators as $coordinator) {
+            if ((int) $coordinator->getKey() !== (int) $sender->getKey()) {
+                $this->sendConversationNotification($request, $sender, $coordinator, $message);
+            }
+        }
+    }
+
+    public function notifyRequestParties(TelemedicineRequest $request, User $sender, string $message): void
+    {
+        $request->loadMissing('creator', 'patientHistory.creator', 'patientHistory.patient.creator');
+        $historyCreator = $request->patientHistory?->creator
+            ?: $request->patientHistory?->patient?->creator;
+
+        collect([$request->creator, $historyCreator])
+            ->filter()
+            ->unique(fn (User $recipient) => (int) $recipient->getKey())
+            ->each(function (User $recipient) use ($request, $sender, $message): void {
+                if ((int) $recipient->getKey() !== (int) $sender->getKey()) {
+                    $this->sendConversationNotification($request, $sender, $recipient, $message);
+                }
+            });
     }
 
     public function notifyAppointmentDoctor(TelemedicineRequest $request, User $sender, User $doctor): void
@@ -210,11 +259,14 @@ final class TelemedicineWorkflowService
     {
         return [
             'patient:patient_id,name,matibabu_card,zan_id,phone,created_by',
-            'patientHistory:patient_histories_id,patient_id,reason_id,board_reason_id,status',
+            'patientHistory:patient_histories_id,patient_id,created_by,reason_id,board_reason_id,status',
+            'patientHistory.creator:id,first_name,middle_name,last_name,email',
+            'patientHistory.patient.creator:id,first_name,middle_name,last_name,email',
             'referral:referral_id,patient_id,patient_histories_id,hospital_id,reason_id,status,referral_number',
             'requestingFacility:hospital_id,hospital_name,hospital_address,referral_type_id',
             'requestingDoctor:id,first_name,middle_name,last_name',
             'creator:id,first_name,middle_name,last_name',
+            'telemedicineCoordinator:id,first_name,middle_name,last_name',
             'documents',
             'latestAppointment.hospital:hospital_id,hospital_name,hospital_address',
             'latestAppointment.coordinator:id,first_name,middle_name,last_name',

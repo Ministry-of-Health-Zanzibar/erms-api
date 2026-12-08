@@ -231,7 +231,7 @@ class PatientController extends Controller
             ->select(
                 'patients.*',
                 DB::raw("(SELECT h.hospital_name FROM hospital_user hu JOIN hospitals h ON h.hospital_id = hu.hospital_id WHERE hu.user_id = users.id ORDER BY hu.hospital_id LIMIT 1) as hospital"),
-                DB::raw("(SELECT hu.role FROM hospital_user hu WHERE hu.user_id = users.id ORDER BY hu.hospital_id LIMIT 1) as hospital_role"),
+                DB::raw("(SELECT hr.name FROM hospital_user hu LEFT JOIN hospital_roles hr ON hr.id = hu.hospital_role_id WHERE hu.user_id = users.id ORDER BY hu.hospital_id LIMIT 1) as hospital_role"),
                 'latest_history.latest_status_text',
             )
             ->orderByRaw("
@@ -574,6 +574,7 @@ class PatientController extends Controller
 
             $patientHistory = \App\Models\PatientHistory::create([
                 'patient_id' => $patient->patient_id,
+                'created_by' => Auth::id(),
                 'referring_doctor' => $doctorName,
                 'file_number' => $request->file_number,
                 'referring_date' => $request->referring_date,
@@ -732,6 +733,7 @@ class PatientController extends Controller
             // 6. Create the patient history (status starts at 'pending')
             $patientHistory = \App\Models\PatientHistory::create([
                 'patient_id' => $patient->patient_id,
+                'created_by' => Auth::id(),
                 'referring_doctor' => $doctorName,
                 'file_number' => $request->file_number,
                 'referring_date' => $request->referring_date,

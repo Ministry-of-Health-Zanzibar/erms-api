@@ -35,7 +35,14 @@ final class PatientVisibility
             'ROLE DIRECTOR GENERAL',
             'ROLE DG',
             'ROLE BILL VERIFICATION OFFICER',
+            'ROLE TELEMEDICINE COORDINATOR',
         ])) {
+            return;
+        }
+
+        if ($viewer->hospitalRoles()
+            ->whereRaw('LOWER(hospital_roles.name) LIKE ?', ['%coordinator%'])
+            ->exists()) {
             return;
         }
 

@@ -18,6 +18,7 @@ class TelemedicineRequest extends Model
     protected $fillable = [
         'reference',
         'request_type',
+        'origin',
         'status',
         'patient_id',
         'patient_histories_id',
@@ -27,6 +28,10 @@ class TelemedicineRequest extends Model
         'created_by',
         'reason',
         'clinical_notes',
+        'hospital_report_text',
+        'next_appointment_date',
+        'coordinator_scheduled_at',
+        'telemedicine_coordinator_id',
         'dcs_comments',
         'dcs_decided_by',
         'dcs_decided_at',
@@ -39,6 +44,8 @@ class TelemedicineRequest extends Model
     protected $casts = [
         'dcs_decided_at' => 'datetime',
         'decision_at' => 'datetime',
+        'next_appointment_date' => 'date',
+        'coordinator_scheduled_at' => 'datetime',
     ];
 
     public function patient()
@@ -69,6 +76,11 @@ class TelemedicineRequest extends Model
     public function creator()
     {
         return $this->belongsTo(User::class, 'created_by');
+    }
+
+    public function telemedicineCoordinator()
+    {
+        return $this->belongsTo(User::class, 'telemedicine_coordinator_id');
     }
 
     public function dcsDecidedBy()

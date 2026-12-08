@@ -23,6 +23,7 @@ class PatientHistory extends Model
 
     protected $fillable = [
         'patient_id',
+        'created_by',
         'reason_id',
         'case_type',
         'referring_doctor',
@@ -130,6 +131,11 @@ class PatientHistory extends Model
     public function patient()
     {
         return $this->belongsTo(Patient::class, 'patient_id', 'patient_id');
+    }
+
+    public function creator()
+    {
+        return $this->belongsTo(User::class, 'created_by');
     }
 
     public function reason()

@@ -140,6 +140,7 @@ class UserProfileCotroller extends Controller
                     'hospital_id' => $hospital->hospital_id,
                     'hospital_name' => $hospital->hospital_name,
                     'hospital_role' => $hospital->pivot->role ?? null,
+                    'hospital_role_id' => $hospital->pivot->hospital_role_id,
                 ];
             })->values()->all(),
         ];

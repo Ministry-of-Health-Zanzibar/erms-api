@@ -50,6 +50,13 @@ Route::middleware(['auth:sanctum', 'not.blocked'])->group(function () {
     Route::get('checkPassword', [App\Http\Controllers\API\User\UserProfileCotroller::class, 'index'])->name('checkPassword');
     Route::get('profile', [App\Http\Controllers\API\User\UserProfileCotroller::class, 'profile'])->name('profile');
     Route::patch('profile', [App\Http\Controllers\API\User\UserProfileCotroller::class, 'updateProfile'])->name('profile.update');
+    Route::patch('profile/hospital-role', [App\Http\Controllers\API\User\HospitalAssignmentController::class, 'updateMyRole']);
+    Route::get('profile/hospital-change-requests', [App\Http\Controllers\API\User\HospitalAssignmentController::class, 'myRequests']);
+    Route::post('profile/hospital-change-requests', [App\Http\Controllers\API\User\HospitalAssignmentController::class, 'requestChange']);
+    Route::get('hospital-roles', [App\Http\Controllers\API\User\HospitalAssignmentController::class, 'roles']);
+    Route::get('hospital-options', [App\Http\Controllers\API\User\HospitalAssignmentController::class, 'hospitals']);
+    Route::get('hospital-change-requests', [App\Http\Controllers\API\User\HospitalAssignmentController::class, 'requests']);
+    Route::post('hospital-change-requests/{requestId}/review', [App\Http\Controllers\API\User\HospitalAssignmentController::class, 'reviewRequest'])->whereNumber('requestId');
     Route::post('changePassword', [App\Http\Controllers\API\User\UserProfileCotroller::class, 'change_password'])->name('changePassword');
     Route::post('resetPassword', [App\Http\Controllers\API\User\UserProfileCotroller::class, 'resetPassword'])->name('resetPassword');
     // Kept as a compatibility alias; both endpoints use the protected,
@@ -264,6 +271,7 @@ Route::middleware(['auth:sanctum', 'not.blocked'])->group(function () {
         Route::post('requests/{id}/appointment-decision', [TelemedicineController::class, 'appointmentDecision'])->whereNumber('id');
         Route::post('requests/{id}/report', [TelemedicineController::class, 'storeReport'])->whereNumber('id');
         Route::post('requests/{id}/decision', [TelemedicineController::class, 'recordDecision'])->whereNumber('id');
+        Route::get('requests/{id}/follow-up-letter', [TelemedicineController::class, 'followUpLetter'])->whereNumber('id');
         Route::get('requests/{requestId}/documents/{documentId}', [TelemedicineController::class, 'documentFile'])
             ->whereNumber('requestId')->whereNumber('documentId')->name('telemedicine.documents.file');
         Route::get('requests/{requestId}/reports/{reportId}/file', [TelemedicineController::class, 'reportFile'])
@@ -286,7 +294,9 @@ Route::middleware(['auth:sanctum', 'not.blocked'])->group(function () {
 
     Route::get('/analytics/referral-trend', [App\Http\Controllers\API\Charts\AnalyticsController::class, 'referralTrend']);
     Route::get('/other-diagnoses-list', [App\Http\Controllers\API\Charts\AnalyticsController::class, 'otherDiagnosesList']);
-    Route::post('/users/{userId}/assign-hospital', [App\Http\Controllers\API\User\UsersCotroller::class, 'assignHospital']);
+    Route::post('/users/{userId}/assign-hospital', [App\Http\Controllers\API\User\HospitalAssignmentController::class, 'assign'])->whereNumber('userId');
+    Route::get('/users/{userId}/hospital-assignments', [App\Http\Controllers\API\User\HospitalAssignmentController::class, 'assignments'])->whereNumber('userId');
+    Route::patch('/users/{userId}/hospital-assignments', [App\Http\Controllers\API\User\HospitalAssignmentController::class, 'updateAssignment'])->whereNumber('userId');
 
     Route::get('patients/autocomplete-matibabu-card', [PatientController::class, 'autocompleteMatibabuCards']);
     // The specific endpoint for Matibabu Card eligibility search
