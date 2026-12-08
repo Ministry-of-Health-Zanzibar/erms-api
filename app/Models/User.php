@@ -64,7 +64,16 @@ class User extends Authenticatable
     // App\Models\User.php
     public function hospitals()
     {
-        return $this->belongsToMany(Hospital::class,'hospital_user','user_id','hospital_id')->withPivot(['role', 'assigned_by'])->withTimestamps();
+        return $this->belongsToMany(Hospital::class, 'hospital_user', 'user_id', 'hospital_id')
+            ->using(HospitalUser::class)
+            ->withPivot(['id', 'hospital_role_id', 'assigned_by'])
+            ->withTimestamps();
+    }
+
+    public function hospitalRoles()
+    {
+        return $this->belongsToMany(HospitalRole::class, 'hospital_user', 'user_id', 'hospital_role_id')
+            ->withPivot('hospital_id');
     }
 
     // In User.php

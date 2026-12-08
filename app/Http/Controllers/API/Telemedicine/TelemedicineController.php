@@ -15,6 +15,7 @@ use App\Services\Telemedicine\TelemedicineWorkflowService;
 use App\Support\Pagination;
 use App\Support\SuperAdminAccess;
 use App\Support\TelemedicineAccess;
+use App\Support\PatientVisibility;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
@@ -36,10 +37,25 @@ class TelemedicineController extends Controller
             return $this->forbidden();
         }
 
+        $caseScopedReader = $request->filled('patient_histories_id')
+            && ($user->can('View Telemedicine') || $user->can('View Patient History') || $user->can('View History') || $user->can('View Referral'));
+        if ($caseScopedReader) {
+            $historyQuery = \App\Models\PatientHistory::query()
+                ->whereKey($request->input('patient_histories_id'));
+            if (! ($user->can('View Referral') && app(\App\Support\HospitalDoctorAccess::class)->hospitalIds($user) === null)) {
+                $historyQuery->whereHas('patient', fn ($patient) => PatientVisibility::apply($patient, $user));
+            }
+            $historyIsVisible = $historyQuery->exists();
+            if (! $historyIsVisible) {
+                return response()->json(['message' => 'Patient history not found', 'statusCode' => 404], 404);
+            }
+        }
+
         $query = TelemedicineRequest::query()
             ->with($this->workflow->requestRelations())
             ->when($request->filled('status'), fn ($q) => $q->where('status', $request->input('status')))
             ->when($request->filled('request_type'), fn ($q) => $q->where('request_type', $request->input('request_type')))
+            ->when($request->filled('patient_histories_id'), fn ($q) => $q->where('patient_histories_id', $request->input('patient_histories_id')))
             ->when($request->filled('search'), function ($q) use ($request): void {
                 $term = mb_strtolower(trim((string) $request->input('search')));
                 $q->where(function ($inner) use ($term): void {
@@ -52,11 +68,13 @@ class TelemedicineController extends Controller
                 });
             });
 
-        if (! $this->isPrivilegedQueueUser($user)) {
+        if (! $this->isPrivilegedQueueUser($user) && ! $caseScopedReader) {
             if (TelemedicineAccess::isCoordinator($user)) {
                 $hospitalIds = $user->hospitals()->pluck('hospitals.hospital_id')->all();
                 $query->where(function ($scope) use ($user, $hospitalIds): void {
                     $scope->where('created_by', $user->getKey())
+                        ->orWhere('telemedicine_coordinator_id', $user->getKey())
+                        ->orWhere('status', TelemedicineWorkflowService::STATUS_AWAITING_COORDINATOR)
                         ->orWhereHas('appointments', function ($appointments) use ($user, $hospitalIds): void {
                             $appointments->where('telemedicine_coordinator_id', $user->getKey());
                             if ($hospitalIds !== []) {
@@ -65,11 +83,18 @@ class TelemedicineController extends Controller
                         });
                 });
             } elseif (TelemedicineAccess::isHospitalDoctor($user)) {
-                $query->where(function ($scope) use ($user): void {
+                $hospitalIds = $user->hospitals()->pluck('hospitals.hospital_id')->all();
+                $query->where(function ($scope) use ($user, $hospitalIds): void {
                     $scope->where('created_by', $user->getKey())
                         ->orWhere('requesting_doctor_id', $user->getKey())
                         ->orWhereHas('patient', fn ($patient) => $patient->where('created_by', $user->getKey()))
+                        ->orWhereHas('patientHistory', fn ($history) => $history->where('created_by', $user->getKey()))
                         ->orWhereHas('appointments', fn ($appointments) => $appointments->where('assigned_doctor_id', $user->getKey()));
+
+                    if ($hospitalIds !== []) {
+                        $scope->orWhereHas('patient.creator.hospitals', fn ($hospitals) => $hospitals->whereIn('hospitals.hospital_id', $hospitalIds))
+                            ->orWhereHas('patientHistory.patient.creator.hospitals', fn ($hospitals) => $hospitals->whereIn('hospitals.hospital_id', $hospitalIds));
+                    }
                 });
             } else {
                 // A role with only the read permission does not receive a
@@ -172,6 +197,7 @@ class TelemedicineController extends Controller
 
         $validator = Validator::make($request->all(), [
             'request_type' => ['required', 'in:follow_up,new_consultation'],
+            'origin' => ['nullable', 'in:legacy,patient_history_workflow,hospital_follow_up'],
             'patient_id' => ['required', 'integer', 'exists:patients,patient_id'],
             'patient_histories_id' => ['nullable', 'integer', 'exists:patient_histories,patient_histories_id'],
             'referral_id' => ['nullable', 'integer', 'exists:referrals,referral_id'],
@@ -179,10 +205,21 @@ class TelemedicineController extends Controller
             'requesting_facility_id' => ['nullable', 'integer', 'exists:hospitals,hospital_id'],
             'reason' => ['nullable', 'string', 'max:4000'],
             'clinical_notes' => ['nullable', 'string', 'max:10000'],
+            'hospital_report_text' => ['nullable', 'string', 'max:20000'],
+            'next_appointment_date' => ['nullable', 'date', 'after_or_equal:today'],
+            'hospital_report_file' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png,doc,docx', 'max:20480'],
             'document_type' => ['nullable', 'string', 'max:80'],
             'documents' => ['nullable', 'array', 'max:10'],
             'documents.*' => ['file', 'mimes:pdf,jpg,jpeg,png,doc,docx', 'max:10240'],
         ]);
+
+        $validator->after(function ($validator) use ($request): void {
+            if ($request->input('origin') === TelemedicineWorkflowService::ORIGIN_HOSPITAL_FOLLOW_UP
+                && ! $request->filled('hospital_report_text')
+                && ! $request->hasFile('hospital_report_file')) {
+                $validator->errors()->add('hospital_report_text', 'Enter the hospital medical report or upload its file.');
+            }
+        });
 
         if ($validator->fails()) {
             return response()->json([
@@ -193,6 +230,21 @@ class TelemedicineController extends Controller
         }
 
         $data = $validator->validated();
+        $origin = $data['origin'] ?? TelemedicineWorkflowService::ORIGIN_LEGACY;
+
+        if ($origin === TelemedicineWorkflowService::ORIGIN_HOSPITAL_FOLLOW_UP
+            && ! TelemedicineAccess::isCoordinator($user)
+            && ! SuperAdminAccess::allowed($user)) {
+            return $this->forbidden();
+        }
+        if ($origin === TelemedicineWorkflowService::ORIGIN_PATIENT_HISTORY
+            && ! (SuperAdminAccess::allowed($user) || $user->hasAnyRole([
+                'ROLE DG',
+                'ROLE DIRECTOR GENERAL',
+                'ROLE MEDICAL BOARD MEMBER',
+            ]) || TelemedicineAccess::isDcs($user) || TelemedicineAccess::isHospitalDoctor($user))) {
+            return $this->forbidden();
+        }
         if (TelemedicineAccess::isDcs($user) && empty($data['patient_histories_id'])) {
             return response()->json([
                 'message' => 'A patient history is required when DCS requests telemedicine from a case review.',
@@ -237,6 +289,10 @@ class TelemedicineController extends Controller
             return response()->json(['message' => 'The patient history does not belong to the selected patient.', 'statusCode' => 422], 422);
         }
 
+        if ($origin !== TelemedicineWorkflowService::ORIGIN_LEGACY && ! $history) {
+            return response()->json(['message' => 'A patient history is required for this telemedicine pathway.', 'statusCode' => 422], 422);
+        }
+
         if ($referral && $history && $referral->patient_histories_id
             && (int) $referral->patient_histories_id !== (int) $history->patient_histories_id) {
             return response()->json(['message' => 'The referral and patient history do not belong to the same case.', 'statusCode' => 422], 422);
@@ -251,23 +307,49 @@ class TelemedicineController extends Controller
 
         $data['requesting_doctor_id'] ??= TelemedicineAccess::isHospitalDoctor($user) ? $user->getKey() : null;
         $data['requesting_facility_id'] ??= $patient->creator?->hospitals?->first()?->hospital_id;
-        $data['status'] = TelemedicineAccess::isCoordinator($user) && $data['request_type'] === TelemedicineWorkflowService::TYPE_FOLLOW_UP
-            ? TelemedicineWorkflowService::STATUS_REGISTERED
-            : TelemedicineWorkflowService::STATUS_AWAITING_BILL_VERIFICATION;
+        $data['origin'] = $origin;
+        $data['status'] = $origin === TelemedicineWorkflowService::ORIGIN_LEGACY
+            ? (TelemedicineAccess::isCoordinator($user) && $data['request_type'] === TelemedicineWorkflowService::TYPE_FOLLOW_UP
+                ? TelemedicineWorkflowService::STATUS_REGISTERED
+                : TelemedicineWorkflowService::STATUS_AWAITING_BILL_VERIFICATION)
+            : TelemedicineWorkflowService::STATUS_AWAITING_COORDINATOR;
 
-        [$requestModel, $created] = DB::transaction(function () use ($data, $request, $user): array {
+        [$requestModel, $created] = DB::transaction(function () use ($data, $request, $user, $origin): array {
             // Serialize registrations for this patient before checking for an
             // active request. This keeps concurrent submissions from creating
             // duplicate workflow records without adding a destructive schema
             // constraint to the existing patient tables.
-            Patient::query()
-                ->whereKey($data['patient_id'])
-                ->lockForUpdate()
-                ->first();
+            if (! empty($data['patient_histories_id'])) {
+                \App\Models\PatientHistory::query()
+                    ->whereKey($data['patient_histories_id'])
+                    ->lockForUpdate()
+                    ->first();
+
+                $historyRequest = TelemedicineRequest::withTrashed()
+                    ->where('patient_histories_id', $data['patient_histories_id'])
+                    ->whereIn('origin', [
+                        TelemedicineWorkflowService::ORIGIN_LEGACY,
+                        TelemedicineWorkflowService::ORIGIN_PATIENT_HISTORY,
+                        TelemedicineWorkflowService::ORIGIN_HOSPITAL_FOLLOW_UP,
+                    ])
+                    ->latest('telemedicine_request_id')
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($historyRequest) {
+                    return [$historyRequest->load($this->workflow->requestRelations()), false];
+                }
+            } else {
+                Patient::query()
+                    ->whereKey($data['patient_id'])
+                    ->lockForUpdate()
+                    ->first();
+            }
 
             $duplicate = TelemedicineRequest::query()
                 ->where('patient_id', $data['patient_id'])
                 ->where('request_type', $data['request_type'])
+                ->where('origin', $origin)
                 ->whereIn('status', $this->workflow->activeStatuses())
                 ->latest('telemedicine_request_id')
                 ->lockForUpdate()
@@ -278,6 +360,7 @@ class TelemedicineController extends Controller
 
             $requestModel = $this->workflow->createManual([
                 'request_type' => $data['request_type'],
+                'origin' => $origin,
                 'status' => $data['status'],
                 'patient_id' => $data['patient_id'],
                 'patient_histories_id' => $data['patient_histories_id'] ?? null,
@@ -286,6 +369,8 @@ class TelemedicineController extends Controller
                 'requesting_facility_id' => $data['requesting_facility_id'] ?? null,
                 'reason' => $data['reason'] ?? null,
                 'clinical_notes' => $data['clinical_notes'] ?? null,
+                'hospital_report_text' => $data['hospital_report_text'] ?? null,
+                'next_appointment_date' => $data['next_appointment_date'] ?? null,
             ], $user);
 
             foreach ($request->file('documents', []) as $file) {
@@ -301,22 +386,45 @@ class TelemedicineController extends Controller
                 ]);
             }
 
+            if ($request->hasFile('hospital_report_file')) {
+                $file = $request->file('hospital_report_file');
+                TelemedicineRequestDocument::create([
+                    'telemedicine_request_id' => $requestModel->getKey(),
+                    'uploaded_by' => $user->getKey(),
+                    'document_type' => 'hospital_medical_report',
+                    'original_name' => $file->getClientOriginalName(),
+                    'file_path' => $file->store('telemedicine/requests', 'local'),
+                    'mime_type' => $file->getClientMimeType(),
+                    'file_size' => $file->getSize(),
+                ]);
+            }
+
             return [$requestModel, true];
         });
 
         if (! $created) {
             return response()->json([
-                'message' => 'An active telemedicine request already exists for this patient and request type.',
+                'message' => ! empty($data['patient_histories_id'])
+                    ? 'A telemedicine request already exists for this patient history. View its result instead of requesting another.'
+                    : 'An active telemedicine request already exists for this patient and request type.',
                 'data' => $requestModel,
                 'statusCode' => 409,
             ], 409);
         }
 
         $requestModel->load('patient');
-        $this->workflow->notifyBillVerificationOfficers($requestModel, $user);
+        if ($origin === TelemedicineWorkflowService::ORIGIN_LEGACY) {
+            $this->workflow->notifyBillVerificationOfficers($requestModel, $user);
+        } elseif ($origin === TelemedicineWorkflowService::ORIGIN_PATIENT_HISTORY) {
+            $this->workflow->notifyCoordinators($requestModel, $user);
+        }
 
         return response()->json([
-            'message' => 'Telemedicine request registered and sent for appointment coordination.',
+            'message' => $origin === TelemedicineWorkflowService::ORIGIN_LEGACY
+                ? 'Telemedicine request registered and sent for appointment coordination.'
+                : ($origin === TelemedicineWorkflowService::ORIGIN_PATIENT_HISTORY
+                    ? 'Telemedicine request registered and the coordinators have been notified.'
+                    : 'Hospital follow-up report registered for coordinator scheduling.'),
             'data' => $requestModel->load($this->workflow->requestRelations()),
             'statusCode' => 201,
         ], 201);
@@ -356,10 +464,9 @@ class TelemedicineController extends Controller
             })
             ->where(function ($query) use ($hospitalId): void {
                 $query->whereHas('roles', fn ($roles) => $roles->where('name', TelemedicineAccess::ROLE_COORDINATOR))
-                    ->orWhereHas('hospitals', function ($hospitals) use ($hospitalId): void {
-                        $hospitals->where('hospitals.hospital_id', $hospitalId)
-                            ->whereRaw("LOWER(COALESCE(hospital_user.role, '')) LIKE ?", ['%coordinator%']);
-                    });
+                    ->orWhereHas('hospitalRoles', fn ($roles) => $roles
+                        ->where('hospital_user.hospital_id', $hospitalId)
+                        ->whereRaw('LOWER(hospital_roles.name) LIKE ?', ['%coordinator%']));
             })
             ->orderBy('first_name')
             ->get(['id', 'first_name', 'middle_name', 'last_name', 'email']);
@@ -382,10 +489,9 @@ class TelemedicineController extends Controller
             })
             ->where(function ($query) use ($hospitalId): void {
                 $query->whereHas('roles', fn ($roles) => $roles->where('name', 'ROLE HOSPITAL USER'))
-                    ->orWhereHas('hospitals', function ($hospitals) use ($hospitalId): void {
-                        $hospitals->where('hospitals.hospital_id', $hospitalId)
-                            ->whereRaw("LOWER(COALESCE(hospital_user.role, '')) LIKE ?", ['%doctor%']);
-                    });
+                    ->orWhereHas('hospitalRoles', fn ($roles) => $roles
+                        ->where('hospital_user.hospital_id', $hospitalId)
+                        ->whereRaw('LOWER(hospital_roles.name) LIKE ?', ['%doctor%']));
             })
             ->orderBy('first_name')
             ->get(['id', 'first_name', 'middle_name', 'last_name', 'email']);
@@ -403,6 +509,13 @@ class TelemedicineController extends Controller
         $telemedicineRequest = TelemedicineRequest::with('patient')->find($id);
         if (! $telemedicineRequest || ! TelemedicineAccess::canAccessRequest($user, $telemedicineRequest)) {
             return response()->json(['message' => 'Telemedicine request not found', 'statusCode' => 404], 404);
+        }
+
+        if (in_array($telemedicineRequest->origin, [
+            TelemedicineWorkflowService::ORIGIN_PATIENT_HISTORY,
+            TelemedicineWorkflowService::ORIGIN_HOSPITAL_FOLLOW_UP,
+        ], true)) {
+            return $this->scheduleCoordinatorFlow($request, $telemedicineRequest, $user);
         }
 
         $validator = Validator::make($request->all(), [
@@ -514,6 +627,15 @@ class TelemedicineController extends Controller
         }
 
         $telemedicineRequest = TelemedicineRequest::with(['latestAppointment.assignedDoctor', 'latestAppointment.coordinator', 'patient'])->find($id);
+        if ($telemedicineRequest && in_array($telemedicineRequest->origin, [
+            TelemedicineWorkflowService::ORIGIN_PATIENT_HISTORY,
+            TelemedicineWorkflowService::ORIGIN_HOSPITAL_FOLLOW_UP,
+        ], true)) {
+            return response()->json([
+                'message' => 'Coordinator-led requests do not require doctor appointment approval.',
+                'statusCode' => 409,
+            ], 409);
+        }
         $appointment = $telemedicineRequest?->latestAppointment;
         if (! $telemedicineRequest || ! $appointment || ! $this->canReviewAppointment($user, $telemedicineRequest, $appointment)) {
             return response()->json(['message' => 'Telemedicine appointment not found', 'statusCode' => 404], 404);
@@ -606,12 +728,22 @@ class TelemedicineController extends Controller
             return response()->json(['message' => 'Telemedicine request not found', 'statusCode' => 404], 404);
         }
 
+        $coordinatorFlow = in_array($telemedicineRequest->origin, [
+            TelemedicineWorkflowService::ORIGIN_PATIENT_HISTORY,
+            TelemedicineWorkflowService::ORIGIN_HOSPITAL_FOLLOW_UP,
+        ], true);
+        if ($coordinatorFlow && ! TelemedicineAccess::isCoordinator($user) && ! SuperAdminAccess::allowed($user)) {
+            return $this->forbidden();
+        }
+
         $validator = Validator::make($request->all(), [
             'report_text' => ['nullable', 'string', 'max:20000'],
             'report_file' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png,doc,docx', 'max:20480'],
         ]);
-        $validator->after(function ($validator) use ($request): void {
-            if (! $request->filled('report_text') && ! $request->hasFile('report_file')) {
+        $validator->after(function ($validator) use ($request, $coordinatorFlow): void {
+            if ($coordinatorFlow && ! $request->hasFile('report_file')) {
+                $validator->errors()->add('report_file', 'Upload the telemedicine result file.');
+            } elseif (! $coordinatorFlow && ! $request->filled('report_text') && ! $request->hasFile('report_file')) {
                 $validator->errors()->add('report_text', 'Enter the consultation report or upload a report file.');
             }
         });
@@ -627,7 +759,8 @@ class TelemedicineController extends Controller
         $file = $request->file('report_file');
         $path = $file?->store('telemedicine/reports', 'local');
 
-        $report = DB::transaction(function () use ($telemedicineRequest, $appointment, $user, $request, $file, $path): TelemedicineReport {
+        $origin = $telemedicineRequest->origin;
+        $report = DB::transaction(function () use ($telemedicineRequest, $appointment, $user, $request, $file, $path, $coordinatorFlow, $origin): TelemedicineReport {
             $report = TelemedicineReport::create([
                 'telemedicine_request_id' => $telemedicineRequest->getKey(),
                 'telemedicine_appointment_id' => $appointment?->getKey(),
@@ -649,17 +782,42 @@ class TelemedicineController extends Controller
                 TelemedicineWorkflowService::STATUS_REPORT_AVAILABLE,
                 $user,
                 'consultation_report_recorded',
-                ['report_id' => $report->getKey(), 'appointment_id' => $appointment?->getKey()],
+                ['report_id' => $report->getKey(), 'appointment_id' => $appointment?->getKey(), 'origin' => $origin],
             );
+
+            if ($coordinatorFlow) {
+                $targetStatus = $origin === TelemedicineWorkflowService::ORIGIN_HOSPITAL_FOLLOW_UP
+                    ? TelemedicineWorkflowService::STATUS_FOLLOW_UP_COMPLETE
+                    : TelemedicineWorkflowService::STATUS_RETURNED_TO_HISTORY;
+                $this->workflow->transition(
+                    $telemedicineRequest,
+                    $targetStatus,
+                    $user,
+                    $origin === TelemedicineWorkflowService::ORIGIN_HOSPITAL_FOLLOW_UP
+                        ? 'hospital_follow_up_completed'
+                        : 'returned_to_patient_history',
+                    ['report_id' => $report->getKey()],
+                );
+            }
 
             return $report;
         });
 
         $telemedicineRequest->load($this->workflow->requestRelations());
-        $this->workflow->notifyReportAvailable($telemedicineRequest, $user, $telemedicineRequest->latestAppointment?->assignedDoctor);
+        if ($coordinatorFlow) {
+            $this->workflow->notifyRequestParties(
+                $telemedicineRequest,
+                $user,
+                sprintf('The telemedicine result for request %s is now available.', $telemedicineRequest->reference),
+            );
+        } else {
+            $this->workflow->notifyReportAvailable($telemedicineRequest, $user, $telemedicineRequest->latestAppointment?->assignedDoctor);
+        }
 
         return response()->json([
-            'message' => 'Consultation report recorded and the responsible doctor has been notified.',
+            'message' => $coordinatorFlow
+                ? 'Telemedicine result saved and the requester and hospital history author have been notified.'
+                : 'Consultation report recorded and the responsible doctor has been notified.',
             'data' => $report->load('recorder:id,first_name,middle_name,last_name'),
             'request' => $telemedicineRequest->fresh()->load($this->workflow->requestRelations()),
             'statusCode' => 201,
@@ -703,6 +861,16 @@ class TelemedicineController extends Controller
         ])->find($id);
         if (! $telemedicineRequest || ! TelemedicineAccess::canAccessRequest($user, $telemedicineRequest)) {
             return response()->json(['message' => 'Telemedicine request not found', 'statusCode' => 404], 404);
+        }
+
+        if (in_array($telemedicineRequest->origin, [
+            TelemedicineWorkflowService::ORIGIN_PATIENT_HISTORY,
+            TelemedicineWorkflowService::ORIGIN_HOSPITAL_FOLLOW_UP,
+        ], true)) {
+            return response()->json([
+                'message' => 'This result continues through the patient-history workflow and does not use a telemedicine decision.',
+                'statusCode' => 409,
+            ], 409);
         }
 
         $appointment = $telemedicineRequest->latestAppointment;
@@ -788,6 +956,90 @@ class TelemedicineController extends Controller
         ]);
     }
 
+    public function followUpLetter(int $id)
+    {
+        $telemedicineRequest = TelemedicineRequest::with([
+            'patient',
+            'patientHistory.creator',
+            'requestingFacility',
+        ])->find($id);
+
+        if (! $telemedicineRequest
+            || ! TelemedicineAccess::canAccessRequest(auth()->user(), $telemedicineRequest)
+            || $telemedicineRequest->origin !== TelemedicineWorkflowService::ORIGIN_HOSPITAL_FOLLOW_UP
+            || $telemedicineRequest->status !== TelemedicineWorkflowService::STATUS_FOLLOW_UP_COMPLETE
+            || ! $telemedicineRequest->next_appointment_date) {
+            return response()->json(['message' => 'Follow-up letter is not available for this request.', 'statusCode' => 404], 404);
+        }
+
+        return response()->view('telemedicine.follow-up-letter', [
+            'telemedicineRequest' => $telemedicineRequest,
+        ]);
+    }
+
+    private function scheduleCoordinatorFlow(Request $request, TelemedicineRequest $telemedicineRequest, User $user)
+    {
+        if (! TelemedicineAccess::isCoordinator($user) && ! SuperAdminAccess::allowed($user)) {
+            return $this->forbidden();
+        }
+
+        $validator = Validator::make($request->all(), [
+            'scheduled_at' => ['required', 'date', 'after:now'],
+        ]);
+        if ($validator->fails()) {
+            return response()->json(['message' => 'Validation failed', 'errors' => $validator->errors(), 'statusCode' => 422], 422);
+        }
+
+        if (! in_array($telemedicineRequest->status, [
+            TelemedicineWorkflowService::STATUS_AWAITING_COORDINATOR,
+            TelemedicineWorkflowService::STATUS_APPOINTMENT_CONFIRMED,
+        ], true)) {
+            return response()->json(['message' => 'This request is not ready for coordinator scheduling.', 'statusCode' => 409], 409);
+        }
+
+        $wasScheduled = $telemedicineRequest->status === TelemedicineWorkflowService::STATUS_APPOINTMENT_CONFIRMED;
+        DB::transaction(function () use ($telemedicineRequest, $user, $request): void {
+            $lockedRequest = TelemedicineRequest::query()
+                ->whereKey($telemedicineRequest->getKey())
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if (! in_array($lockedRequest->status, [
+                TelemedicineWorkflowService::STATUS_AWAITING_COORDINATOR,
+                TelemedicineWorkflowService::STATUS_APPOINTMENT_CONFIRMED,
+            ], true)) {
+                throw ValidationException::withMessages(['scheduled_at' => 'This request is no longer available for scheduling.']);
+            }
+
+            $lockedRequest->forceFill([
+                'coordinator_scheduled_at' => $request->input('scheduled_at'),
+                'telemedicine_coordinator_id' => $user->getKey(),
+            ])->save();
+
+            $this->workflow->transition(
+                $lockedRequest,
+                TelemedicineWorkflowService::STATUS_APPOINTMENT_CONFIRMED,
+                $user,
+                'coordinator_appointment_scheduled',
+                ['scheduled_at' => $request->input('scheduled_at')],
+            );
+        });
+
+        $telemedicineRequest->refresh()->load($this->workflow->requestRelations());
+        $date = $telemedicineRequest->coordinator_scheduled_at?->format('d M Y, H:i');
+        $this->workflow->notifyRequestParties(
+            $telemedicineRequest,
+            $user,
+            sprintf('Telemedicine request %s is scheduled for %s.', $telemedicineRequest->reference, $date ?: 'the selected date and time'),
+        );
+
+        return response()->json([
+            'message' => $wasScheduled ? 'Telemedicine schedule updated and the requester and hospital history author were notified.' : 'Telemedicine scheduled and the requester and hospital history author were notified.',
+            'data' => $telemedicineRequest,
+            'statusCode' => $wasScheduled ? 200 : 201,
+        ], $wasScheduled ? 200 : 201);
+    }
+
     private function eligibleHospitals()
     {
         return Hospital::query()
@@ -807,9 +1059,9 @@ class TelemedicineController extends Controller
             ->whereHas('hospitals', fn ($query) => $query->where('hospitals.hospital_id', $hospitalId))
             ->where(function ($query) use ($hospitalId): void {
                 $query->whereHas('roles', fn ($roles) => $roles->where('name', TelemedicineAccess::ROLE_COORDINATOR))
-                    ->orWhereHas('hospitals', fn ($hospitals) => $hospitals
-                        ->where('hospitals.hospital_id', $hospitalId)
-                        ->whereRaw("LOWER(COALESCE(hospital_user.role, '')) LIKE ?", ['%coordinator%']));
+                    ->orWhereHas('hospitalRoles', fn ($roles) => $roles
+                        ->where('hospital_user.hospital_id', $hospitalId)
+                        ->whereRaw('LOWER(hospital_roles.name) LIKE ?', ['%coordinator%']));
             })
             ->first();
     }
@@ -821,9 +1073,9 @@ class TelemedicineController extends Controller
             ->whereHas('hospitals', fn ($query) => $query->where('hospitals.hospital_id', $hospitalId))
             ->where(function ($query) use ($hospitalId): void {
                 $query->whereHas('roles', fn ($roles) => $roles->where('name', 'ROLE HOSPITAL USER'))
-                    ->orWhereHas('hospitals', fn ($hospitals) => $hospitals
-                        ->where('hospitals.hospital_id', $hospitalId)
-                        ->whereRaw("LOWER(COALESCE(hospital_user.role, '')) LIKE ?", ['%doctor%']));
+                    ->orWhereHas('hospitalRoles', fn ($roles) => $roles
+                        ->where('hospital_user.hospital_id', $hospitalId)
+                        ->whereRaw('LOWER(hospital_roles.name) LIKE ?', ['%doctor%']));
             })
             ->first();
     }
@@ -855,6 +1107,7 @@ class TelemedicineController extends Controller
                 'ROLE DIRECTOR GENERAL',
                 TelemedicineAccess::ROLE_BILL_VERIFICATION,
                 TelemedicineAccess::ROLE_DCS,
+                'ROLE MEDICAL BOARD MEMBER',
             ]);
     }
 
@@ -877,7 +1130,7 @@ class TelemedicineController extends Controller
 
     private function canAccessPatient(User $user, Patient $patient): bool
     {
-        if ($this->isPrivilegedQueueUser($user)) {
+        if ($this->isPrivilegedQueueUser($user) || TelemedicineAccess::isCoordinator($user)) {
             return true;
         }
 

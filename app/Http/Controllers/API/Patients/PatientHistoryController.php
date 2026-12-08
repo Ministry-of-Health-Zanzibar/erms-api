@@ -19,6 +19,7 @@ use App\Services\ReasonResolver;
 use App\Support\Pagination;
 use App\Support\PatientVisibility;
 use App\Support\SuperAdminAccess;
+use App\Support\TelemedicineAccess;
 
 /**
  * @OA\Tag(
@@ -58,8 +59,10 @@ class PatientHistoryController extends Controller
     private const TELEMEDICINE_FORWARD_BLOCKING_STATUSES = [
         'registered',
         'awaiting_bill_verification',
+        'awaiting_coordinator',
         'appointment_requested',
         'appointment_confirmed',
+        'report_available',
     ];
 
     public function __construct()
@@ -544,12 +547,10 @@ class PatientHistoryController extends Controller
             ], 404);
         }
 
-        if (
-            Schema::hasTable('telemedicine_requests')
-            && (SuperAdminAccess::allowed($user) || $user->hasAnyRole(['ROLE MKURUGENZI TIBA', 'ROLE SUPERVISOR']))
-        ) {
+        if (Schema::hasTable('telemedicine_requests') && TelemedicineAccess::canView($user)) {
             $telemedicineRequest = TelemedicineRequest::query()
                 ->where('patient_histories_id', $history->patient_histories_id)
+                ->whereIn('origin', ['legacy', 'patient_history_workflow', 'hospital_follow_up'])
                 ->latest('telemedicine_request_id')
                 ->first(['telemedicine_request_id', 'reference', 'request_type', 'status']);
 
@@ -888,6 +889,15 @@ class PatientHistoryController extends Controller
             $history = PatientHistory::query()
                 ->lockForUpdate()
                 ->findOrFail($id);
+            if ($this->hasPendingTelemedicineRequest($history->patient_histories_id)) {
+                DB::rollBack();
+
+                return response()->json([
+                    'status' => false,
+                    'message' => 'The telemedicine result must be released before submitting the Medical Board decision.',
+                    'statusCode' => 409,
+                ], 409);
+            }
             $workflow = app(PatientHistoryWorkflowService::class);
             $boardReasonId = app(ReasonResolver::class)->resolve(
                 $request->input('board_reason_id'),
@@ -921,6 +931,7 @@ class PatientHistoryController extends Controller
                 $referral = Referral::create([
                     'patient_id' => $history->patient_id,
                     'patient_histories_id' => $history->patient_histories_id,
+                    'telemedicine_request_id' => $this->releasedTelemedicineRequestId($history->patient_histories_id),
                     'reason_id' => $boardReasonId,
                     'status' => 'Requested',
                     'referral_number' => $referralNumber,
@@ -1015,6 +1026,15 @@ class PatientHistoryController extends Controller
             $history = PatientHistory::query()
                 ->lockForUpdate()
                 ->findOrFail($id);
+            if ($this->hasPendingTelemedicineRequest($history->patient_histories_id)) {
+                DB::rollBack();
+
+                return response()->json([
+                    'status' => false,
+                    'message' => 'The telemedicine result must be released before submitting the Medical Board decision.',
+                    'statusCode' => 409,
+                ], 409);
+            }
             $workflow = app(PatientHistoryWorkflowService::class);
             $boardReasonId = app(ReasonResolver::class)->resolve(
                 $request->input('board_reason_id'),
@@ -1069,6 +1089,7 @@ class PatientHistoryController extends Controller
                     $referral = Referral::create([
                         'patient_id' => $history->patient_id,
                         'patient_histories_id' => $history->patient_histories_id,
+                        'telemedicine_request_id' => $this->releasedTelemedicineRequestId($history->patient_histories_id),
                         'reason_id' => $boardReasonId,
                         'status' => $newReferralStatus,
                         'referral_number' => $referralNumber,
@@ -1497,8 +1518,26 @@ class PatientHistoryController extends Controller
 
         return TelemedicineRequest::query()
             ->where('patient_histories_id', $patientHistoryId)
+            ->whereIn('origin', ['legacy', 'patient_history_workflow', 'hospital_follow_up'])
             ->whereIn('status', self::TELEMEDICINE_FORWARD_BLOCKING_STATUSES)
             ->exists();
+    }
+
+    private function releasedTelemedicineRequestId(int $patientHistoryId): ?int
+    {
+        if (! Schema::hasTable('telemedicine_requests')) {
+            return null;
+        }
+
+        $requestId = TelemedicineRequest::query()
+            ->where('patient_histories_id', $patientHistoryId)
+            ->whereIn('origin', ['legacy', 'patient_history_workflow', 'hospital_follow_up'])
+            ->whereHas('reports')
+            ->whereNotIn('status', ['cancelled'])
+            ->latest('telemedicine_request_id')
+            ->value('telemedicine_request_id');
+
+        return $requestId === null ? null : (int) $requestId;
     }
 
     public function getMkurugenziComments($id)
@@ -1738,6 +1777,13 @@ class PatientHistoryController extends Controller
                     ->lockForUpdate()
                     ->findOrFail($id);
 
+                if ($newStatus !== 'rejected' && $this->hasPendingTelemedicineRequest($history->patient_histories_id)) {
+                    throw new \RuntimeException(
+                        'The telemedicine result must be released before this patient history can move to another workflow stage.',
+                        409,
+                    );
+                }
+
                 if (! $this->isValidTransition($history->status, $newStatus)) {
                     throw new \RuntimeException("Invalid status transition from {$history->status} to {$newStatus}.");
                 }
@@ -1811,11 +1857,12 @@ class PatientHistoryController extends Controller
                 'statusCode' => 403,
             ], 403);
         } catch (\RuntimeException $exception) {
+            $statusCode = $exception->getCode() === 409 ? 409 : 400;
             return response()->json([
                 'success' => false,
                 'message' => $exception->getMessage(),
-                'statusCode' => 400,
-            ], 400);
+                'statusCode' => $statusCode,
+            ], $statusCode);
         }
 
         return response()->json([

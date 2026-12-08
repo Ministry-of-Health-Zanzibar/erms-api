@@ -22,6 +22,7 @@ use Illuminate\Validation\ValidationException;
 use Illuminate\Support\Str;
 use App\Support\Pagination;
 use App\Support\HospitalDoctorAccess;
+use App\Support\TelemedicineAccess;
 
 class HospitalLetterController extends Controller
 {
@@ -82,9 +83,8 @@ class HospitalLetterController extends Controller
 
     /**
      * Stream an uploaded follow-up document through the authenticated API.
-     * Hospital users may review the uploaded file for an authorized follow-up,
-     * but generated-letter and print endpoints remain restricted until DG
-     * approval is recorded.
+     * Hospital users may review the uploaded file for an authorized follow-up.
+     * New hospital follow-ups are immediately eligible for their normal print flow.
      */
     public function file(int $id)
     {
@@ -111,6 +111,13 @@ class HospitalLetterController extends Controller
                 'message' => 'Follow-up letter file not found',
                 'statusCode' => 404,
             ], 404);
+        }
+
+        if (TelemedicineAccess::isCoordinator($user)
+            && ! $user->can('View Hospital Letter')
+            && ! $user->can('View FollowUp')
+            && (! $letter || ! $this->isTelemedicineLinkedReferral($letter->referral))) {
+            return response()->json(['message' => 'Follow-up letter file not found', 'statusCode' => 404], 404);
         }
 
         if (!$letter || !$letter->letter_file) {
@@ -381,10 +388,11 @@ class HospitalLetterController extends Controller
         $user = auth()->user();
         $doctorAccess = app(HospitalDoctorAccess::class);
         $isHospitalProposal = $doctorAccess->isHospitalDoctor($user);
+        $isTelemedicineCoordinator = TelemedicineAccess::isCoordinator($user);
 
-        // Hospital users submit a proposal through the same form. Other users
-        // retain the existing direct follow-up workflow.
-        if (! $isHospitalProposal && ! $user->can('Create Hospital Letter')) {
+        // Hospital users and telemedicine coordinators create follow-ups directly.
+        // Other authorized users retain the existing direct follow-up workflow.
+        if (! $isHospitalProposal && ! $isTelemedicineCoordinator && ! $user->can('Create Hospital Letter')) {
             return response()->json([
                 'message'    => 'Forbidden',
                 'statusCode' => 403
@@ -449,6 +457,11 @@ class HospitalLetterController extends Controller
             ], 404);
         }
 
+        if ($isTelemedicineCoordinator && ! $isHospitalProposal && ! $user->can('Create Hospital Letter')
+            && ! $this->isTelemedicineLinkedReferral($referral)) {
+            return response()->json(['message' => 'Follow-up request not found', 'statusCode' => 404], 404);
+        }
+
         if ($existing = $this->existingSubmission($validated)) {
             return response()->json(['message' => 'Follow-up already saved successfully', 'data' => $existing, 'statusCode' => 200]);
         }
@@ -474,51 +487,8 @@ class HospitalLetterController extends Controller
 
         $validated['created_by'] = Auth::id();
 
-        if ($isHospitalProposal) {
-            $letter = DB::transaction(function () use ($validated, $referral, $user, $doctorAccess): HospitalLetter {
-                $referral = Referral::query()->lockForUpdate()->find($referral->getKey());
-                if (! $referral || ! $doctorAccess->canAccessReferral($user, $referral)) {
-                    if (! empty($validated['letter_file'])) {
-                        Storage::disk('local')->delete($validated['letter_file']);
-                    }
-                    abort(404, 'Follow-up request not found');
-                }
-
-                $letter = HospitalLetter::create([
-                    'referral_id' => $referral->getKey(),
-                    'content_summary' => $validated['content_summary'] ?? null,
-                    'next_appointment_date' => $validated['next_appointment_date'] ?? null,
-                    'letter_file' => $validated['letter_file'] ?? null,
-                    'outcome' => $validated['outcome'],
-                    'submission_key' => $validated['submission_key'] ?? null,
-                    'dg_approval_status' => 'pending',
-                    'proposed_hospital_id' => $validated['hospital_id'] ?? null,
-                    'proposed_by' => $user->getKey(),
-                    'dg_approval_requested_at' => now(),
-                ]);
-
-                FollowUp::create([
-                    'letter_id' => $letter->getKey(),
-                    'patient_id' => $referral->patient_id,
-                    'followup_date' => $validated['followup_date'] ?? now()->toDateString(),
-                    'notes' => $validated['content_summary'] ?? null,
-                    'followup_status' => match ($validated['outcome']) {
-                        'Follow-up' => 'Ongoing',
-                        'Transferred' => 'Transferred',
-                        default => 'Closed',
-                    },
-                ]);
-
-                return $letter;
-            });
-
-            $this->notifyDirectorGeneralOfFollowUp($letter, $referral, $user);
-
-            return response()->json([
-                'message' => 'Follow-up request sent to the Director General for review.',
-                'data' => $letter->load(['proposedHospital', 'proposedBy']),
-                'statusCode' => 200,
-            ]);
+        if ($isHospitalProposal || $isTelemedicineCoordinator) {
+            $validated['dg_approval_status'] = 'not_required';
         }
 
         $letter = DB::transaction(function () use ($validated, $referral, $transfers): HospitalLetter {
@@ -596,10 +566,27 @@ class HospitalLetterController extends Controller
         });
 
         return response()->json([
-            'message'    => 'Follow-up created successfully',
+            'message'    => 'Follow-up created successfully. The follow-up letter is available immediately.',
             'data'       => $letter,
             'statusCode' => 200
         ]);
+    }
+
+    private function isTelemedicineLinkedReferral(?Referral $referral): bool
+    {
+        if (! $referral) {
+            return false;
+        }
+
+        if ($referral->telemedicine_request_id) {
+            return true;
+        }
+
+        return $referral->patient_histories_id !== null
+            && \App\Models\TelemedicineRequest::query()
+                ->where('patient_histories_id', $referral->patient_histories_id)
+                ->whereIn('origin', ['legacy', 'patient_history_workflow', 'hospital_follow_up'])
+                ->exists();
     }
 
     private function existingSubmission(array $data): ?HospitalLetter
@@ -996,6 +983,8 @@ class HospitalLetterController extends Controller
         return $user && ($user->can('View Hospital Letter')
             || $user->can('View FollowUp')
             || app(HospitalDoctorAccess::class)->isHospitalDoctor($user)
+            || TelemedicineAccess::isCoordinator($user)
             || $user->hasAnyRole(['ROLE ADMIN', 'ROLE SUPER ADMIN', 'ROLE SUPERADMIN', 'ROLE DG', 'ROLE DIRECTOR GENERAL']));
     }
+
 }

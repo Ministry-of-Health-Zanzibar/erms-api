@@ -11,6 +11,7 @@ use App\Models\Referral;
 use App\Services\Letters\LetterDocumentService;
 use App\Services\TransferReferralService;
 use App\Support\HospitalDoctorAccess;
+use App\Support\TelemedicineAccess;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -26,11 +27,14 @@ class LetterDocumentController extends Controller
         if (!$this->canViewReferralLetter()) {
             $approvedFollowUp = HospitalLetter::with('referral.patient')
                 ->where('transferred_referral_id', $referralId)
-                ->where('dg_approval_status', 'confirmed')
+                ->whereIn('dg_approval_status', ['confirmed', 'not_required'])
                 ->latest('letter_id')
                 ->first();
 
-            if (!app(HospitalDoctorAccess::class)->canPrintFollowUpLetter(auth()->user(), $approvedFollowUp)) {
+            if (!app(HospitalDoctorAccess::class)->canPrintFollowUpLetter(auth()->user(), $approvedFollowUp)
+                || (TelemedicineAccess::isCoordinator(auth()->user())
+                    && ! auth()->user()->canAny(['View ReferralLetter', 'View FollowUp', 'View Hospital Letter'])
+                    && ! $this->isTelemedicineFollowUp($approvedFollowUp))) {
                 return $this->forbidden();
             }
         }
@@ -63,11 +67,14 @@ class LetterDocumentController extends Controller
         if (!$this->canViewReferralLetter()) {
             $approvedFollowUp = HospitalLetter::with('referral.patient')
                 ->where('transferred_referral_id', $referralId)
-                ->where('dg_approval_status', 'confirmed')
+                ->whereIn('dg_approval_status', ['confirmed', 'not_required'])
                 ->latest('letter_id')
                 ->first();
 
-            if (!app(HospitalDoctorAccess::class)->canPrintFollowUpLetter(auth()->user(), $approvedFollowUp)) {
+            if (!app(HospitalDoctorAccess::class)->canPrintFollowUpLetter(auth()->user(), $approvedFollowUp)
+                || (TelemedicineAccess::isCoordinator(auth()->user())
+                    && ! auth()->user()->canAny(['View ReferralLetter', 'View FollowUp', 'View Hospital Letter'])
+                    && ! $this->isTelemedicineFollowUp($approvedFollowUp))) {
                 return $this->forbidden();
             }
         }
@@ -115,7 +122,10 @@ class LetterDocumentController extends Controller
                 : response()->json(['message' => 'Follow-up letter not found', 'statusCode' => 404], 404);
         }
 
-        if (!app(HospitalDoctorAccess::class)->canPrintFollowUpLetter(auth()->user(), $letter)) {
+        if (!app(HospitalDoctorAccess::class)->canPrintFollowUpLetter(auth()->user(), $letter)
+            || (TelemedicineAccess::isCoordinator(auth()->user())
+                && ! auth()->user()->canAny(['View ReferralLetter', 'View FollowUp', 'View Hospital Letter'])
+                && ! $this->isTelemedicineFollowUp($letter))) {
             return $this->forbidden();
         }
 
@@ -153,7 +163,10 @@ class LetterDocumentController extends Controller
                 : response()->json(['message' => 'Follow-up letter not found', 'statusCode' => 404], 404);
         }
 
-        if (!app(HospitalDoctorAccess::class)->canPrintFollowUpLetter(auth()->user(), $letter)) {
+        if (!app(HospitalDoctorAccess::class)->canPrintFollowUpLetter(auth()->user(), $letter)
+            || (TelemedicineAccess::isCoordinator(auth()->user())
+                && ! auth()->user()->canAny(['View ReferralLetter', 'View FollowUp', 'View Hospital Letter'])
+                && ! $this->isTelemedicineFollowUp($letter))) {
             return $this->forbidden();
         }
 
@@ -285,7 +298,23 @@ class LetterDocumentController extends Controller
             && ($user->can('View Hospital Letter')
                 || $user->can('View FollowUp')
                 || $hospitalUser
+                || TelemedicineAccess::isCoordinator($user)
                 || $user->hasAnyRole(['ROLE ADMIN', 'ROLE SUPER ADMIN', 'ROLE SUPERADMIN', 'ROLE DG', 'ROLE DIRECTOR GENERAL']));
+    }
+
+    private function isTelemedicineFollowUp(?HospitalLetter $letter): bool
+    {
+        $referral = $letter?->referral;
+        if (! $referral) {
+            return false;
+        }
+
+        return $referral->telemedicine_request_id !== null
+            || ($referral->patient_histories_id !== null
+                && \App\Models\TelemedicineRequest::query()
+                    ->where('patient_histories_id', $referral->patient_histories_id)
+                    ->whereIn('origin', ['legacy', 'patient_history_workflow', 'hospital_follow_up'])
+                    ->exists());
     }
 
     private function canViewPrintHistory(): bool

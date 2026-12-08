@@ -3,6 +3,7 @@
 namespace App\Support;
 
 use App\Models\TelemedicineRequest;
+use App\Models\PatientHistory;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
 
@@ -32,8 +33,9 @@ final class TelemedicineAccess
         }
 
         return DB::table('hospital_user')
+            ->join('hospital_roles', 'hospital_roles.id', '=', 'hospital_user.hospital_role_id')
             ->where('user_id', $user->getKey())
-            ->whereRaw("LOWER(COALESCE(role, '')) LIKE ?", ['%coordinator%'])
+            ->whereRaw('LOWER(hospital_roles.name) LIKE ?', ['%coordinator%'])
             ->exists();
     }
 
@@ -50,8 +52,9 @@ final class TelemedicineAccess
 
         return $user->hasRole('ROLE HOSPITAL USER')
             || DB::table('hospital_user')
+                ->join('hospital_roles', 'hospital_roles.id', '=', 'hospital_user.hospital_role_id')
                 ->where('user_id', $user->getKey())
-                ->whereRaw("LOWER(COALESCE(role, '')) LIKE ?", ['%doctor%'])
+                ->whereRaw('LOWER(hospital_roles.name) LIKE ?', ['%doctor%'])
                 ->exists();
     }
 
@@ -60,6 +63,9 @@ final class TelemedicineAccess
         return (bool) $user && (
             SuperAdminAccess::allowed($user)
             || $user->can('View Telemedicine')
+            || $user->can('View Patient History')
+            || $user->can('View History')
+            || $user->can('View Referral')
             || $user->hasAnyRole([
                 'ROLE DG',
                 'ROLE DIRECTOR GENERAL',
@@ -67,7 +73,9 @@ final class TelemedicineAccess
                 self::ROLE_COORDINATOR,
                 self::ROLE_DCS,
                 'ROLE HOSPITAL USER',
+                'ROLE MEDICAL BOARD MEMBER',
             ])
+            || self::isCoordinator($user)
         );
     }
 
@@ -79,6 +87,7 @@ final class TelemedicineAccess
             || self::isDcs($user)
             || self::isCoordinator($user)
             || self::isHospitalDoctor($user)
+            || $user->hasAnyRole(['ROLE DG', 'ROLE DIRECTOR GENERAL', 'ROLE MEDICAL BOARD MEMBER'])
         );
     }
 
@@ -133,6 +142,7 @@ final class TelemedicineAccess
                 'ROLE DIRECTOR GENERAL',
                 self::ROLE_BILL_VERIFICATION,
                 self::ROLE_DCS,
+                'ROLE MEDICAL BOARD MEMBER',
             ])) {
             return true;
         }
@@ -142,18 +152,44 @@ final class TelemedicineAccess
             return true;
         }
 
-        $request->loadMissing('patient', 'appointments');
+        if (in_array($request->origin, ['legacy', 'patient_history_workflow', 'hospital_follow_up'], true)
+            && ($user->can('View Telemedicine') || $user->can('View Patient History') || $user->can('View History') || $user->can('View Referral'))
+            && $request->patient_histories_id) {
+            if ($user->can('View Referral') && app(HospitalDoctorAccess::class)->hospitalIds($user) === null) {
+                return PatientHistory::query()
+                    ->whereKey($request->patient_histories_id)
+                    ->exists();
+            }
+
+            return PatientHistory::query()
+                ->whereKey($request->patient_histories_id)
+                ->whereHas('patient', fn ($patient) => PatientVisibility::apply($patient, $user))
+                ->exists();
+        }
+
+        $request->loadMissing('patient.creator.hospitals', 'patientHistory.creator', 'patientHistory.patient.creator.hospitals', 'appointments');
         if ((int) ($request->patient?->created_by ?? 0) === (int) $user->getKey()) {
+            return true;
+        }
+        if ((int) ($request->patientHistory?->created_by ?? 0) === (int) $user->getKey()) {
             return true;
         }
 
         if (self::isCoordinator($user)) {
             $hospitalIds = $user->hospitals()->pluck('hospitals.hospital_id')->map(fn ($id) => (int) $id)->all();
-            return $request->appointments->contains(fn ($appointment): bool => in_array((int) $appointment->hospital_id, $hospitalIds, true)
+            return (int) $request->telemedicine_coordinator_id === (int) $user->getKey()
+                || in_array($request->origin, ['patient_history_workflow', 'hospital_follow_up'], true)
+                || $request->appointments->contains(fn ($appointment): bool => in_array((int) $appointment->hospital_id, $hospitalIds, true)
                 || (int) $appointment->telemedicine_coordinator_id === (int) $user->getKey());
         }
 
         if (self::isHospitalDoctor($user)) {
+            $hospitalIds = $user->hospitals()->pluck('hospitals.hospital_id')->map(fn ($id) => (int) $id)->all();
+            $patientCreator = $request->patientHistory?->patient?->creator ?: $request->patient?->creator;
+            if ($hospitalIds !== [] && $patientCreator?->hospitals()->whereIn('hospitals.hospital_id', $hospitalIds)->exists()) {
+                return true;
+            }
+
             return $request->appointments->contains(fn ($appointment): bool => (int) $appointment->assigned_doctor_id === (int) $user->getKey());
         }
 

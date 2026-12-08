@@ -280,6 +280,10 @@ class PatientListController extends Controller
                             'reason',
                             'boardReason',
                             'patient',
+                            'telemedicineRequests' => function ($requests): void {
+                                $requests->whereIn('origin', ['legacy', 'patient_history_workflow', 'hospital_follow_up'])
+                                    ->orderByDesc('telemedicine_request_id');
+                            },
                             // Only active referrals affect the board decision.
                             // Closed/cancelled referrals belong to an older workflow.
                             'referrals' => function ($referrals) {

@@ -75,7 +75,10 @@ class Hospital extends Model
 
     public function users()
     {
-        return $this->belongsToMany(User::class,'hospital_user','hospital_id','user_id')->withPivot(['role', 'assigned_by'])->withTimestamps();
+        return $this->belongsToMany(User::class, 'hospital_user', 'hospital_id', 'user_id')
+            ->using(HospitalUser::class)
+            ->withPivot(['id', 'hospital_role_id', 'assigned_by'])
+            ->withTimestamps();
     }
 
     // Automatically generate hospital_code before creating

@@ -138,11 +138,7 @@ final class HospitalDoctorAccess
         return $this->isHospitalDoctor($user);
     }
 
-    /**
-     * Hospital users may print a follow-up letter only after the DG has
-     * explicitly confirmed that particular submission. This keeps pending
-     * requests read-only while allowing the doctor to act on the approval.
-     */
+    /** Hospital users may print direct follow-ups and previously approved records. */
     public function canPrintFollowUpLetter(?User $user, ?HospitalLetter $letter): bool
     {
         if (! $user || ! $letter) {
@@ -170,7 +166,7 @@ final class HospitalDoctorAccess
             }
         }
 
-        return $letter->dg_approval_status === 'confirmed'
+        return in_array($letter->dg_approval_status, ['confirmed', 'not_required'], true)
             && $this->canAccessReferral($user, $letter->referral);
     }
 }
