@@ -94,11 +94,15 @@ class MedicalBoadController extends Controller
 
         $search = trim((string) $request->input('search', ''));
         $query->when($search !== '', function ($query) use ($search): void {
-            $term = mb_strtolower($search);
+            $term = '%'.mb_strtolower($search).'%';
             $query->where(function ($query) use ($term): void {
-                $query->whereRaw('LOWER(patient_list_title) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(reference_number) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(board_type) LIKE ?', [$term.'%']);
+                $query->whereRaw('CAST(patient_list_id AS VARCHAR) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(patient_list_title, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(reference_number, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(board_type, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('CAST(no_of_patients AS VARCHAR) LIKE ?', [$term])
+                    ->orWhereRaw('CAST(board_date AS VARCHAR) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(patient_list_file, \'\')) LIKE ?', [$term]);
             });
         });
 

@@ -118,13 +118,7 @@ class ReferralController extends Controller
 
         $search = trim((string) $request->input('search', ''));
         if ($search !== '') {
-            $term = mb_strtolower($search);
-            $query->whereHas('patient', function ($patientQuery) use ($term): void {
-                $patientQuery->whereRaw('LOWER(name) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(phone) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(matibabu_card) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(zan_id) LIKE ?', [$term.'%']);
-            });
+            $this->applyReferralTableSearch($query, '%'.mb_strtolower($search).'%');
         }
 
         $query->when($request->filled('status'), function ($query) use ($request): void {
@@ -171,13 +165,7 @@ class ReferralController extends Controller
             }
 
             if ($search !== '') {
-                $term = mb_strtolower($search);
-                $sourceQuery->whereHas('patient', function ($patientQuery) use ($term): void {
-                    $patientQuery->whereRaw('LOWER(name) LIKE ?', [$term.'%'])
-                        ->orWhereRaw('LOWER(phone) LIKE ?', [$term.'%'])
-                        ->orWhereRaw('LOWER(matibabu_card) LIKE ?', [$term.'%'])
-                        ->orWhereRaw('LOWER(zan_id) LIKE ?', [$term.'%']);
-                });
+                $this->applyHistoryTableSearch($sourceQuery, '%'.mb_strtolower($search).'%');
             }
 
             $sourceQuery->when($request->filled('date_from'), function ($q) use ($request): void {
@@ -1220,6 +1208,90 @@ class ReferralController extends Controller
     //     ], 200);
     // }
     // ==========================
+
+    private function applyReferralTableSearch($query, string $like): void
+    {
+        $query->where(function ($searchQuery) use ($like): void {
+            $searchQuery->whereRaw('CAST(referral_id AS VARCHAR) LIKE ?', [$like])
+                ->orWhereRaw('CAST(referral_number AS VARCHAR) LIKE ?', [$like])
+                ->orWhereRaw('LOWER(COALESCE(status, \'\')) LIKE ?', [$like])
+                ->orWhereHas('patient', function ($patient) use ($like): void {
+                    $patient->whereRaw('CAST(patient_id AS VARCHAR) LIKE ?', [$like])
+                        ->orWhereRaw('LOWER(COALESCE(name, \'\')) LIKE ?', [$like])
+                        ->orWhereRaw('LOWER(COALESCE(phone, \'\')) LIKE ?', [$like])
+                        ->orWhereRaw('LOWER(COALESCE(matibabu_card, \'\')) LIKE ?', [$like])
+                        ->orWhereRaw('LOWER(COALESCE(zan_id, \'\')) LIKE ?', [$like]);
+                })
+                ->orWhereHas('patientHistory', function ($history) use ($like): void {
+                    $this->applyHistoryFieldsSearch($history, $like);
+                })
+                ->orWhereHas('diagnoses', function ($diagnosis) use ($like): void {
+                    $diagnosis->whereRaw('LOWER(COALESCE(diagnosis_name, \'\')) LIKE ?', [$like])
+                        ->orWhereRaw('LOWER(COALESCE(diagnosis_code, \'\')) LIKE ?', [$like]);
+                })
+                ->orWhereHas('reason', function ($reason) use ($like): void {
+                    $reason->whereRaw('LOWER(COALESCE(referral_reason_name, \'\')) LIKE ?', [$like]);
+                })
+                ->orWhereHas('hospital', function ($hospital) use ($like): void {
+                    $hospital->whereRaw('LOWER(COALESCE(hospital_name, \'\')) LIKE ?', [$like]);
+                })
+                ->orWhereHas('referralLetters', function ($letter) use ($like): void {
+                    $this->applyPrintedLetterSearch($letter, $like);
+                })
+                ->orWhereHas('boardedOutLetter', function ($letter) use ($like): void {
+                    $this->applyPrintedLetterSearch($letter, $like);
+                });
+        });
+    }
+
+    private function applyHistoryTableSearch($query, string $like): void
+    {
+        $query->where(function ($searchQuery) use ($like): void {
+            $searchQuery->whereRaw('CAST(patient_histories_id AS VARCHAR) LIKE ?', [$like]);
+            $this->applyHistoryFieldsSearch($searchQuery, $like);
+        });
+    }
+
+    private function applyHistoryFieldsSearch($query, string $like): void
+    {
+        $query->orWhereRaw('LOWER(COALESCE(status, \'\')) LIKE ?', [$like])
+            ->orWhereRaw('LOWER(COALESCE(case_type, \'\')) LIKE ?', [$like])
+            ->orWhereRaw('LOWER(COALESCE(board_comments, \'\')) LIKE ?', [$like])
+            ->orWhereHas('patient', function ($patient) use ($like): void {
+                $patient->whereRaw('CAST(patient_id AS VARCHAR) LIKE ?', [$like])
+                    ->orWhereRaw('LOWER(COALESCE(name, \'\')) LIKE ?', [$like])
+                    ->orWhereRaw('LOWER(COALESCE(phone, \'\')) LIKE ?', [$like])
+                    ->orWhereRaw('LOWER(COALESCE(matibabu_card, \'\')) LIKE ?', [$like])
+                    ->orWhereRaw('LOWER(COALESCE(zan_id, \'\')) LIKE ?', [$like]);
+            })
+            ->orWhereHas('diagnoses', function ($diagnosis) use ($like): void {
+                $diagnosis->whereRaw('LOWER(COALESCE(diagnosis_name, \'\')) LIKE ?', [$like])
+                    ->orWhereRaw('LOWER(COALESCE(diagnosis_code, \'\')) LIKE ?', [$like]);
+            })
+            ->orWhereHas('boardDiagnoses', function ($diagnosis) use ($like): void {
+                $diagnosis->whereRaw('LOWER(COALESCE(diagnosis_name, \'\')) LIKE ?', [$like])
+                    ->orWhereRaw('LOWER(COALESCE(diagnosis_code, \'\')) LIKE ?', [$like]);
+            })
+            ->orWhereHas('reason', function ($reason) use ($like): void {
+                $reason->whereRaw('LOWER(COALESCE(referral_reason_name, \'\')) LIKE ?', [$like]);
+            })
+            ->orWhereHas('boardedOutLetters', function ($letter) use ($like): void {
+                $this->applyPrintedLetterSearch($letter, $like);
+            });
+    }
+
+    private function applyPrintedLetterSearch($query, string $like): void
+    {
+        $query->where(function ($searchQuery) use ($like): void {
+            $searchQuery->whereRaw("LOWER(CASE WHEN COALESCE(is_printed, false) THEN 'printed' ELSE 'not printed' END) LIKE ?", [$like])
+                ->orWhereRaw('CAST(printed_at AS VARCHAR) LIKE ?', [$like])
+                ->orWhereRaw('CAST(print_count AS VARCHAR) LIKE ?', [$like])
+                ->orWhereHas('printedBy', function ($user) use ($like): void {
+                    $user->whereRaw("LOWER(CONCAT_WS(' ', first_name, middle_name, last_name)) LIKE ?", [$like])
+                        ->orWhereRaw('LOWER(COALESCE(email, \'\')) LIKE ?', [$like]);
+                });
+        });
+    }
 
     private function formatHistory($history)
     {
