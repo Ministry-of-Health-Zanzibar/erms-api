@@ -153,13 +153,17 @@ class UsersCotroller extends Controller
 
         $search = trim((string) $request->input('search', ''));
         if ($search !== '') {
-            $term = mb_strtolower($search);
+            $term = '%'.mb_strtolower($search).'%';
             $query->where(function ($query) use ($term): void {
-                $query->whereRaw('LOWER(users.first_name) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(users.middle_name) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(users.last_name) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(users.email) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(users.phone_no) LIKE ?', [$term.'%']);
+                $query->whereRaw('CAST(users.id AS VARCHAR) LIKE ?', [$term])
+                    ->orWhereRaw("LOWER(CONCAT_WS(' ', users.first_name, users.middle_name, users.last_name)) LIKE ?", [$term])
+                    ->orWhereRaw('LOWER(COALESCE(users.gender, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(users.address, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(users.email, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(users.phone_no, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(hospitals.hospital_name, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(roles.name, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw("LOWER(CASE WHEN users.is_blocked THEN 'blocked' WHEN users.deleted_at IS NOT NULL THEN 'inactive' ELSE 'active' END) LIKE ?", [$term]);
             });
         }
 

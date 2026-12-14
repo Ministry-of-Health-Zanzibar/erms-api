@@ -82,10 +82,11 @@ class DiagnosisController extends Controller
         $query = Diagnosis::query()
             ->select('diagnosis_id', 'diagnosis_name', 'diagnosis_code', 'uuid', 'deleted_at')
             ->when($search !== '', function ($query) use ($search): void {
-                $term = mb_strtolower($search);
+                $term = '%'.mb_strtolower($search).'%';
                 $query->where(function ($query) use ($term): void {
-                    $query->whereRaw('LOWER(diagnosis_name) LIKE ?', [$term.'%'])
-                        ->orWhereRaw('LOWER(diagnosis_code) LIKE ?', [$term.'%']);
+                    $query->whereRaw('CAST(diagnosis_id AS VARCHAR) LIKE ?', [$term])
+                        ->orWhereRaw('LOWER(diagnosis_name) LIKE ?', [$term])
+                        ->orWhereRaw('LOWER(diagnosis_code) LIKE ?', [$term]);
                 });
             })
             ->orderBy($sort, $direction)

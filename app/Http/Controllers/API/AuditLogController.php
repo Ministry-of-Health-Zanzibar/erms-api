@@ -44,11 +44,21 @@ class AuditLogController extends Controller
             ->when($request->filled('search'), function ($query) use ($request): void {
                 $search = mb_strtolower(trim((string) $request->input('search')));
                 $query->where(function ($query) use ($search): void {
-                    $query->whereRaw('LOWER(description) LIKE ?', ['%'.$search.'%'])
+                    $like = '%'.$search.'%';
+                    $query->whereRaw('CAST(id AS VARCHAR) LIKE ?', [$like])
+                        ->orWhereRaw('CAST(created_at AS VARCHAR) LIKE ?', [$like])
+                        ->orWhereRaw('LOWER(COALESCE(event, \'\')) LIKE ?', [$like])
+                        ->orWhereRaw('LOWER(COALESCE(log_name, \'\')) LIKE ?', [$like])
+                        ->orWhereRaw('LOWER(COALESCE(description, \'\')) LIKE ?', [$like])
                         ->orWhereRaw('LOWER(subject_type) LIKE ?', ['%'.$search.'%'])
+                        ->orWhereRaw('CAST(subject_id AS VARCHAR) LIKE ?', [$like])
+                        ->orWhereRaw("LOWER(COALESCE(properties->>'action', '')) LIKE ?", [$like])
+                        ->orWhereRaw("LOWER(COALESCE(properties->>'module', '')) LIKE ?", [$like])
+                        ->orWhereRaw('CAST(properties AS VARCHAR) LIKE ?', [$like])
                         ->orWhereHas('causer', function ($causerQuery) use ($search): void {
                             $causerQuery->whereRaw('LOWER(email) LIKE ?', ['%'.$search.'%'])
                                 ->orWhereRaw('LOWER(first_name) LIKE ?', ['%'.$search.'%'])
+                                ->orWhereRaw('LOWER(COALESCE(middle_name, \'\')) LIKE ?', ['%'.$search.'%'])
                                 ->orWhereRaw('LOWER(last_name) LIKE ?', ['%'.$search.'%']);
                         });
                 });

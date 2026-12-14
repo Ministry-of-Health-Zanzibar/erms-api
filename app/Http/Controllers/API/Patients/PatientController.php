@@ -141,12 +141,20 @@ class PatientController extends Controller
 
         $search = trim((string) $request->input('search', ''));
         if ($search !== '') {
-            $term = mb_strtolower($search);
+            $term = '%'.mb_strtolower($search).'%';
             $query->where(function ($query) use ($term): void {
-                $query->whereRaw('LOWER(name) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(phone) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(matibabu_card) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(zan_id) LIKE ?', [$term.'%']);
+                $query->whereRaw('CAST(patient_id AS VARCHAR) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(name, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(matibabu_card, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(zan_id, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('CAST(date_of_birth AS VARCHAR) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(gender, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(phone, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(position, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(job, \'\')) LIKE ?', [$term])
+                    ->orWhereHas('geographicalLocation', function ($location) use ($term): void {
+                        $location->whereRaw('LOWER(COALESCE(location_name, \'\')) LIKE ?', [$term]);
+                    });
             });
         }
 
@@ -214,12 +222,24 @@ class PatientController extends Controller
 
         $search = trim((string) $request->input('search', ''));
         if ($search !== '') {
-            $term = mb_strtolower($search);
+            $term = '%'.mb_strtolower($search).'%';
             $query->where(function ($query) use ($term): void {
-                $query->whereRaw('LOWER(patients.name) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(patients.phone) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(patients.matibabu_card) LIKE ?', [$term.'%'])
-                    ->orWhereRaw('LOWER(patients.zan_id) LIKE ?', [$term.'%']);
+                $query->whereRaw('CAST(patients.patient_id AS VARCHAR) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(patients.name, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(patients.phone, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(patients.matibabu_card, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(patients.zan_id, \'\')) LIKE ?', [$term])
+                    ->orWhereRaw('LOWER(COALESCE(latest_history.latest_status_text, \'\')) LIKE ?', [$term])
+                    ->orWhereHas('latestHistory', function ($history) use ($term): void {
+                        $history->whereRaw('LOWER(COALESCE(case_type, \'\')) LIKE ?', [$term]);
+                    })
+                    ->orWhereExists(function ($hospitalQuery) use ($term): void {
+                        $hospitalQuery->selectRaw('1')
+                            ->from('hospital_user as search_hospital_user')
+                            ->join('hospitals as search_hospitals', 'search_hospitals.hospital_id', '=', 'search_hospital_user.hospital_id')
+                            ->whereColumn('search_hospital_user.user_id', 'users.id')
+                            ->whereRaw('LOWER(COALESCE(search_hospitals.hospital_name, \'\')) LIKE ?', [$term]);
+                    });
             });
         }
 

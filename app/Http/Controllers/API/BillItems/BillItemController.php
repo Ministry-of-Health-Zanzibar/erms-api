@@ -64,10 +64,12 @@ class BillItemController extends Controller
                 $query->where('bill_id', $request->input('bill_id'));
             })
             ->when($search !== '', function ($query) use ($search): void {
-                $term = mb_strtolower($search);
+                $term = '%'.mb_strtolower($search).'%';
                 $query->where(function ($query) use ($term): void {
-                    $query->whereRaw('LOWER(description) LIKE ?', [$term.'%'])
-                        ->orWhereRaw('CAST(bill_id AS VARCHAR) LIKE ?', [$term.'%']);
+                    $query->whereRaw('CAST(bill_item_id AS VARCHAR) LIKE ?', [$term])
+                        ->orWhereRaw('LOWER(COALESCE(description, \'\')) LIKE ?', [$term])
+                        ->orWhereRaw('CAST(bill_id AS VARCHAR) LIKE ?', [$term])
+                        ->orWhereRaw('CAST(amount AS VARCHAR) LIKE ?', [$term]);
                 });
             })
             ->latest('bill_item_id')
