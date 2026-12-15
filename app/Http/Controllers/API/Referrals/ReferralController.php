@@ -118,7 +118,19 @@ class ReferralController extends Controller
 
         $search = trim((string) $request->input('search', ''));
         if ($search !== '') {
-            $this->applyReferralTableSearch($query, '%'.mb_strtolower($search).'%');
+            // $this->applyReferralTableSearch($query, '%'.mb_strtolower($search).'%');
+            $query->where(function ($q) use ($search) {
+
+                $q->where('referral_number', 'ILIKE', "%{$search}%")
+            
+                ->orWhereHas('patient', function ($patient) use ($search) {
+            
+                    $patient->where('name', 'ILIKE', "%{$search}%")
+                            ->orWhere('phone', 'ILIKE', "%{$search}%")
+                            ->orWhere('zan_id', 'ILIKE', "%{$search}%")
+                            ->orWhere('matibabu_card', 'ILIKE', "%{$search}%");
+                });
+            });
         }
 
         $query->when($request->filled('status'), function ($query) use ($request): void {
