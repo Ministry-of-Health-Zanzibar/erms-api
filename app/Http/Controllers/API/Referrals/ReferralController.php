@@ -11,6 +11,7 @@ use App\Models\Bill;
 use App\Models\Payment;
 use App\Models\TelemedicineRequest;
 use App\Services\ConfirmedHospitalChangeService;
+use App\Services\Telemedicine\TelemedicineCaseDocuments;
 use DB;
 use Illuminate\Http\Request;
 use App\Http\Controllers\Controller;
@@ -1012,7 +1013,7 @@ class ReferralController extends Controller
     //         'statusCode' => 200,
     //     ], 200);
     // }
-    public function show(Request $request, int $id)
+    public function show(Request $request, int $id, ?string $document = null)
     {
         $user = auth()->user();
         $doctorAccess = app(HospitalDoctorAccess::class);
@@ -1286,6 +1287,18 @@ class ReferralController extends Controller
                 'message' => 'Invalid type',
                 'statusCode' => 422,
             ], 422);
+        }
+
+        // Resolve documents only for the case authorized and linked above.
+        if ($history && ($type === 'referral' || $doctorAccess->canViewReferrals($user))) {
+            $documents = app(TelemedicineCaseDocuments::class);
+            $files = $documents->forRecord($history, $type === 'referral' ? $referral->telemedicine_request_id : null);
+            if ($document !== null) {
+                return $documents->preview($files, $document);
+            }
+            $history->setAttribute('case_documents', $documents->describe($files));
+        } elseif ($document !== null) {
+            abort(404);
         }
 
         // The record page prints the original hospital letter even when the

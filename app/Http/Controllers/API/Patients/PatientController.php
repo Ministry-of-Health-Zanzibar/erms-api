@@ -10,6 +10,8 @@ use App\Models\PatientFile;
 use App\Services\MatibabuService;
 use App\Services\PatientHistoryWorkflowService;
 use App\Services\ReasonResolver;
+use App\Services\Telemedicine\TelemedicineCaseDocuments;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -524,7 +526,8 @@ class PatientController extends Controller
             'reason_id' => ['nullable', 'numeric', 'exists:reasons,reason_id'],
             'custom_reason' => ['nullable', 'string', 'max:255'],
             'case_type' => ['required', 'in:Emergency,Routine'],
-            'history_file' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:2048'],
+            'history_file' => [$user->hasRole('ROLE HOSPITAL USER') ? 'required' : 'nullable', ...TelemedicineCaseDocuments::UPLOAD_RULES],
+            'mri_file' => [$user->hasRole('ROLE HOSPITAL USER') ? 'required' : 'prohibited', ...TelemedicineCaseDocuments::UPLOAD_RULES],
             'diagnosis_ids' => ['nullable', 'array'],
             'diagnosis_ids.*' => ['exists:diagnoses,diagnosis_id'],
 
@@ -549,6 +552,7 @@ class PatientController extends Controller
             }
         }
 
+        $mriPath = null;
         DB::beginTransaction();
         try {
             $reasonId = app(ReasonResolver::class)->resolve(
@@ -627,6 +631,10 @@ class PatientController extends Controller
                 );
             }
 
+            if ($request->hasFile('mri_file')) {
+                $mriPath = TelemedicineCaseDocuments::storeFile($request->file('mri_file'), 'patient-histories/mri');
+                $patientHistory->update(['mri_file' => $mriPath]);
+            }
             if ($request->hasFile('history_file')) {
                 $file = $request->file('history_file');
                 $fileName = 'history_'.time().'_'.uniqid().'.'.$file->getClientOriginalExtension();
@@ -635,6 +643,7 @@ class PatientController extends Controller
             }
 
             DB::commit();
+            $mriPath = null;
 
             if (! $isDataEntry) {
                 // NOTIFICATIONS
@@ -661,6 +670,9 @@ class PatientController extends Controller
             ], 201);
         } catch (\Throwable $e) {
             DB::rollBack();
+            if ($mriPath) {
+                Storage::disk('local')->delete($mriPath);
+            }
 
             return Helper::serverError($e, 'Failed to process the patient record.');
         }
@@ -708,7 +720,8 @@ class PatientController extends Controller
             'physical_findings' => ['nullable', 'string'],
             'investigations' => ['nullable', 'string'],
             'management_done' => ['nullable', 'string'],
-            'history_file' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:2048'],
+            'history_file' => [$user->hasRole('ROLE HOSPITAL USER') ? 'required' : 'nullable', ...TelemedicineCaseDocuments::UPLOAD_RULES],
+            'mri_file' => [$user->hasRole('ROLE HOSPITAL USER') ? 'required' : 'prohibited', ...TelemedicineCaseDocuments::UPLOAD_RULES],
             'diagnosis_ids' => ['nullable', 'array'],
             'diagnosis_ids.*' => ['exists:diagnoses,diagnosis_id'],
 
@@ -726,6 +739,7 @@ class PatientController extends Controller
             return response()->json(['status' => 'error', 'errors' => $validator->errors(), 'statusCode' => 422], 422);
         }
 
+        $mriPath = null;
         DB::beginTransaction();
         try {
             $reasonId = app(ReasonResolver::class)->resolve(
@@ -775,6 +789,10 @@ class PatientController extends Controller
             }
 
             // 8. Handle history file upload
+            if ($request->hasFile('mri_file')) {
+                $mriPath = TelemedicineCaseDocuments::storeFile($request->file('mri_file'), 'patient-histories/mri');
+                $patientHistory->update(['mri_file' => $mriPath]);
+            }
             if ($request->hasFile('history_file')) {
                 $file = $request->file('history_file');
                 $fileName = 'history_'.time().'_'.uniqid().'.'.$file->getClientOriginalExtension();
@@ -853,6 +871,7 @@ class PatientController extends Controller
             );
 
             DB::commit();
+            $mriPath = null;
 
             return response([
                 'data' => [
@@ -865,6 +884,9 @@ class PatientController extends Controller
             ], 201);
         } catch (\Throwable $e) {
             DB::rollBack();
+            if ($mriPath) {
+                Storage::disk('local')->delete($mriPath);
+            }
 
             return Helper::serverError($e, 'Failed to process the patient record.');
         }

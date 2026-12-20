@@ -47,6 +47,7 @@ class PatientFile extends Model
      */
     protected $fillable = [
         'patient_id',
+        'telemedicine_request_id',
         'file_name',
         'file_path',
         'file_type',
@@ -66,6 +67,12 @@ class PatientFile extends Model
     /**
      * Relationships
      */
+
+    protected static function booted(): void
+    {
+        // Private identity documents must not appear in general patient files or board summaries.
+        static::addGlobalScope('generalFiles', fn ($query) => $query->whereNull('patient_files.telemedicine_request_id'));
+    }
 
     // Each file belongs to one patient
     public function patient()

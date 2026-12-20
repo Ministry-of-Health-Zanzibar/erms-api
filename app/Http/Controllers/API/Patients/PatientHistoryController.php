@@ -16,6 +16,8 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
 use App\Services\PatientHistoryWorkflowService;
 use App\Services\ReasonResolver;
+use App\Services\Telemedicine\TelemedicineCaseDocuments;
+use Illuminate\Support\Facades\Storage;
 use App\Support\Pagination;
 use App\Support\PatientVisibility;
 use App\Support\SuperAdminAccess;
@@ -301,7 +303,8 @@ class PatientHistoryController extends Controller
             'management_done' => 'nullable|string',
             'diagnosis_ids' => 'nullable|array',
             'diagnosis_ids.*' => 'exists:diagnoses,diagnosis_id',
-            'history_file' => 'nullable|file|mimes:pdf,jpg,jpeg,png|max:2048',
+            'history_file' => [$user->hasRole('ROLE HOSPITAL USER') ? 'required' : 'nullable', ...TelemedicineCaseDocuments::UPLOAD_RULES],
+            'mri_file' => [$user->hasRole('ROLE HOSPITAL USER') ? 'required' : 'prohibited', ...TelemedicineCaseDocuments::UPLOAD_RULES],
         ]);
 
         if (! $request->filled('reason_id') && trim((string) $request->input('custom_reason')) === '') {
@@ -316,6 +319,7 @@ class PatientHistoryController extends Controller
             ], 422);
         }
 
+        $mriPath = null;
         try {
             // Extract only allowed data
             $data = $request->only([
@@ -400,15 +404,21 @@ class PatientHistoryController extends Controller
             // Handle optional file upload
             if ($request->hasFile('history_file')) {
                 $file = $request->file('history_file');
-                $fileName = 'history_'.date('Ymd_His').'.'.$file->getClientOriginalExtension();
+                $fileName = 'history_'.$file->hashName();
                 $file->move(public_path('uploads/historyFiles/'), $fileName);
                 $data['history_file'] = 'uploads/historyFiles/'.$fileName;
+            }
+
+            if ($request->hasFile('mri_file')) {
+                $mriPath = TelemedicineCaseDocuments::storeFile($request->file('mri_file'), 'patient-histories/mri');
+                $data['mri_file'] = $mriPath;
             }
 
             // Normal submissions enter the Medical Board queue directly. The
             // retired initial Director review must not be recreated by the DB default.
             $data['status'] = PatientHistory::INITIAL_STATUS;
             $history = PatientHistory::create($data);
+            $mriPath = null;
 
             // Attach diagnoses if provided
             if ($request->filled('diagnosis_ids')) {
@@ -427,6 +437,10 @@ class PatientHistoryController extends Controller
             ], 201);
 
         } catch (\Exception $e) {
+            if ($mriPath) {
+                Storage::disk('local')->delete($mriPath);
+            }
+
             return Helper::serverError($e, 'Patient history creation failed.');
         }
     }
@@ -495,7 +509,7 @@ class PatientHistoryController extends Controller
     //         'statusCode' => 200
     //     ]);
     // }
-    public function show(int $id)
+    public function show(int $id, ?string $document = null)
     {
         $user = auth()->user();
 
@@ -546,6 +560,13 @@ class PatientHistoryController extends Controller
                 'statusCode' => 404,
             ], 404);
         }
+
+        $documents = app(TelemedicineCaseDocuments::class);
+        $files = $documents->forRecord($history);
+        if ($document !== null) {
+            return $documents->preview($files, $document);
+        }
+        $history->setAttribute('case_documents', $documents->describe($files));
 
         if (Schema::hasTable('telemedicine_requests') && TelemedicineAccess::canView($user)) {
             $telemedicineRequest = TelemedicineRequest::query()

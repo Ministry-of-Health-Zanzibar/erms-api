@@ -9,6 +9,7 @@ use App\Models\Referral;
 use App\Models\TelemedicineRequest;
 use App\Models\TelemedicineWorkflowEvent;
 use App\Models\User;
+use DateTimeInterface;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Schema;
@@ -164,6 +165,31 @@ final class TelemedicineWorkflowService
         }
     }
 
+    public function notifyRescheduled(
+        TelemedicineRequest $request,
+        User $sender,
+        DateTimeInterface $previous,
+        DateTimeInterface $scheduled,
+    ): void {
+        $message = sprintf(
+            'Telemedicine appointment %s was rescheduled from %s to %s (EAT).',
+            $request->reference,
+            $previous->format('d M Y, H:i'),
+            $scheduled->format('d M Y, H:i'),
+        );
+        if ($request->status === self::STATUS_APPOINTMENT_REQUESTED) {
+            $message .= ' The new time is awaiting confirmation.';
+        }
+
+        // The queue's creator relation omits email. Fetch both recipients privately
+        // and send once when the same user created the request and the history.
+        $history = $request->patientHistory;
+        $recipientIds = array_filter([$request->created_by, $history?->created_by ?? $history?->patient?->created_by]);
+        foreach (User::query()->whereKey($recipientIds)->get() as $recipient) {
+            $this->sendConversationNotification($request, $sender, $recipient, $message);
+        }
+    }
+
     public function notifyRequestParties(TelemedicineRequest $request, User $sender, string $message): void
     {
         $request->loadMissing('creator', 'patientHistory.creator', 'patientHistory.patient.creator');
@@ -311,18 +337,28 @@ final class TelemedicineWorkflowService
             return;
         }
 
-        try {
-            Mail::to($recipient->email)->queue(new ConversationNotification(
-                $conversation,
-                trim($sender->first_name.' '.$sender->middle_name.' '.$sender->last_name),
-                $recipient,
-            ));
-        } catch (\Throwable $exception) {
-            Log::warning('Telemedicine notification email could not be queued', [
-                'telemedicine_request_id' => $request->getKey(),
-                'recipient_id' => $recipient->getKey(),
-                'error' => $exception->getMessage(),
-            ]);
+        $queueEmail = static function () use ($conversation, $sender, $recipient, $request): void {
+            try {
+                Mail::to($recipient->email)->queue(new ConversationNotification(
+                    $conversation,
+                    trim($sender->first_name.' '.$sender->middle_name.' '.$sender->last_name),
+                    $recipient,
+                ));
+            } catch (\Throwable $exception) {
+                Log::warning('Telemedicine notification email could not be queued', [
+                    'telemedicine_request_id' => $request->getKey(),
+                    'recipient_id' => $recipient->getKey(),
+                    'error' => $exception->getMessage(),
+                ]);
+            }
+        };
+
+        // The sync driver runs SMTP inline. Keep the in-app notification immediate
+        // and wait until the HTTP response has been sent before contacting SMTP.
+        if (config('queue.connections.'.config('queue.default').'.driver') === 'sync') {
+            app()->terminating($queueEmail);
+        } else {
+            $queueEmail();
         }
     }
 

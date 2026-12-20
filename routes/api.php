@@ -113,6 +113,7 @@ Route::middleware(['auth:sanctum', 'not.blocked'])->group(function () {
 
     // REFERRAL APIs
     Route::resource('referrals', ReferralController::class);
+    Route::get('referrals/{id}/documents/{document}', [ReferralController::class, 'show'])->whereNumber('id');
     Route::get('referralwithbills', [ReferralController::class, 'getReferralwithBills']);
     Route::get('referral/{referral_id}', [ReferralController::class, 'getReferralById']);
     Route::post('referral/action', [ReferralController::class, 'handleAction']);
@@ -242,6 +243,7 @@ Route::middleware(['auth:sanctum', 'not.blocked'])->group(function () {
         Route::get('/', [PatientHistoryController::class, 'index']);
         Route::get('/{id}/workflow-events', [App\Http\Controllers\API\PatientHistoryWorkflowController::class, 'index'])->whereNumber('id');
         Route::get('/{id}', [PatientHistoryController::class, 'show']);
+        Route::get('/{id}/documents/{document}', [PatientHistoryController::class, 'show'])->whereNumber('id');
         Route::post('/', [PatientHistoryController::class, 'store']);
         Route::post('/update/{id}', [PatientHistoryController::class, 'update']);
         Route::delete('/{id}', [PatientHistoryController::class, 'destroy']);
@@ -263,6 +265,8 @@ Route::middleware(['auth:sanctum', 'not.blocked'])->group(function () {
         Route::get('patients', [TelemedicineController::class, 'patients']);
         Route::get('requests', [TelemedicineController::class, 'index']);
         Route::get('requests/{id}', [TelemedicineController::class, 'show'])->whereNumber('id');
+        Route::get('requests/{id}/history', [TelemedicineController::class, 'caseHistory'])->whereNumber('id');
+        Route::get('requests/{id}/history/pdf', [TelemedicineController::class, 'casePdf'])->whereNumber('id');
         Route::post('requests', [TelemedicineController::class, 'store']);
         Route::get('hospitals', [TelemedicineController::class, 'hospitals']);
         Route::get('hospitals/{hospitalId}/coordinators', [TelemedicineController::class, 'coordinators'])->whereNumber('hospitalId');
@@ -270,6 +274,8 @@ Route::middleware(['auth:sanctum', 'not.blocked'])->group(function () {
         Route::post('requests/{id}/appointment', [TelemedicineController::class, 'schedule'])->whereNumber('id');
         Route::post('requests/{id}/appointment-decision', [TelemedicineController::class, 'appointmentDecision'])->whereNumber('id');
         Route::post('requests/{id}/report', [TelemedicineController::class, 'storeReport'])->whereNumber('id');
+        Route::post('requests/{requestId}/reports/{reportId}', [TelemedicineController::class, 'updateReport'])
+            ->whereNumber('requestId')->whereNumber('reportId');
         Route::post('requests/{id}/decision', [TelemedicineController::class, 'recordDecision'])->whereNumber('id');
         Route::get('requests/{id}/follow-up-letter', [TelemedicineController::class, 'followUpLetter'])->whereNumber('id');
         Route::get('requests/{requestId}/documents/{documentId}', [TelemedicineController::class, 'documentFile'])
