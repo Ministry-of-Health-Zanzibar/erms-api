@@ -14,7 +14,11 @@ use App\Models\TelemedicineRequestDocument;
 use App\Models\User;
 use App\Services\Telemedicine\TelemedicineCaseDocuments;
 use App\Services\Telemedicine\TelemedicineWorkflowService;
+<<<<<<< HEAD
 use App\Support\HospitalDoctorAccess;
+=======
+use App\Services\Telemedicine\TelemedicineCaseDocuments;
+>>>>>>> itsmryussuf
 use App\Support\Pagination;
 use App\Support\SuperAdminAccess;
 use App\Support\TelemedicineAccess;

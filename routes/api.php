@@ -99,6 +99,8 @@ Route::middleware(['auth:sanctum', 'not.blocked'])->group(function () {
     Route::post('patients/storePatientAndHistory', [PatientController::class, 'storePatientAndHistory']);
     Route::post('patients/register-with-auto-approval', [PatientController::class, 'storePatientAndHistoryAutoApproved']);
     Route::post('patients/updatePatientAndHistory/{patient_id}', [PatientController::class, 'updatePatientAndHistory']);
+    Route::get('patients/showForUpdate/{patientId}/documents/{historyId}/{document}', [PatientController::class, 'editDocument'])
+        ->whereNumber('patientId')->whereNumber('historyId')->whereIn('document', ['history_file', 'mri_file']);
     Route::get('patients/showForUpdate/{patient_id}', [PatientController::class, 'showForUpdate']);
     Route::get('patientsHistories', [PatientController::class, 'patientsHistories']);
     Route::delete('patients/delete/{id}', [PatientController::class, 'delete']);
