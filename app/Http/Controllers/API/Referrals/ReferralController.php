@@ -233,7 +233,7 @@ class ReferralController extends Controller
             ->orderByDesc('has_pending')
             ->orderByDesc('latest_activity')
             ->orderByDesc('source_key')
-            ->simplePaginate($perPage);
+            ->paginate($perPage);
 
         $candidateRows = collect($candidates->items());
         $realReferralNumbers = $candidateRows->where('source', 'real')->pluck('source_key');
@@ -573,12 +573,9 @@ class ReferralController extends Controller
 
         return response([
             'data' => $finalData,
-            'meta' => [
-                'current_page' => $candidates->currentPage(),
-                'per_page' => $candidates->perPage(),
+            'meta' => Pagination::meta($candidates) + [
                 'next_page_url' => $candidates->nextPageUrl(),
                 'prev_page_url' => $candidates->previousPageUrl(),
-                'has_more_pages' => $candidates->hasMorePages(),
             ],
             'statusCode' => 200
         ], 200);

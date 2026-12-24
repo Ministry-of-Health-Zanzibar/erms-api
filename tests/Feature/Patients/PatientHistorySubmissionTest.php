@@ -93,6 +93,48 @@ class PatientHistorySubmissionTest extends TestCase
         $this->assertDatabaseCount('patient_histories', 0);
     }
 
+    public function test_registration_preserves_referral_symbols_and_text_after_a_pasted_null(): void
+    {
+        $this->seedPatientVisibilityRecords();
+        $this->loginPatientViewer(4, 'ROLE HOSPITAL USER', true, 'hospital@mohz.go.tz');
+        DB::table('geographical_locations')->insert(['location_id' => '1', 'location_name' => 'Sample']);
+        Schema::table('patient_histories', function (Blueprint $table): void {
+            $table->integer('created_by')->nullable();
+            $table->string('file_number')->nullable();
+            foreach (['history_of_presenting_illness', 'physical_findings', 'investigations', 'management_done'] as $field) {
+                $table->text($field)->nullable();
+            }
+        });
+        Schema::table('reasons', function (Blueprint $table): void {
+            $table->string('reason_descriptions')->nullable();
+            $table->integer('created_by')->nullable();
+            $table->timestamps();
+        });
+        // The fixtures insert explicit IDs, leaving PostgreSQL sequences at their initial values.
+        if (DB::getDriverName() === 'pgsql') {
+            foreach (['patients' => 'patient_id', 'reasons' => 'reason_id', 'patient_histories' => 'patient_histories_id'] as $table => $id) {
+                DB::statement("SELECT setval(pg_get_serial_sequence('$table', '$id'), MAX($id)) FROM $table");
+            }
+        }
+
+        $fields = [
+            'file_number' => 'REF/26-#01(A)',
+            'history_of_presenting_illness' => "Pain < 2 days,\0fever ≥ 38°C",
+            'physical_findings' => 'SpO₂ 97% | BP 120/80 mmHg',
+            'investigations' => 'Na⁺ 140 mmol/L, WBC > 10 × 10⁹/L',
+            'management_done' => 'O₂ @ 2 L/min + 5 µg ± 1 µg',
+        ];
+        $response = $this->post('/api/patients/storePatientAndHistory', $fields + [
+            'name' => 'Sample', 'location_id' => '1', 'case_type' => 'Emergency', 'has_insurance' => '0',
+            'custom_reason' => "ENT & O'Brien’s review + follow-up", 'diagnosis_ids' => [1], 'referring_date' => '2026-12-24',
+        ], ['Accept' => 'application/json'])->assertCreated();
+
+        $history = PatientHistory::findOrFail($response->json('data.history.patient_histories_id'));
+        $fields['history_of_presenting_illness'] = 'Pain < 2 days, fever ≥ 38°C';
+        $this->assertSame($fields, $history->only(array_keys($fields)));
+        $this->assertSame("ENT & O'Brien’s review + follow-up", $history->reason->referral_reason_name);
+    }
+
     public function test_add_history_enters_the_medical_board_queue_without_forging_approval(): void
     {
         $this->postJson('/api/patient-histories', [
