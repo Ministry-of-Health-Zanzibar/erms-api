@@ -99,6 +99,8 @@ Route::middleware(['auth:sanctum', 'not.blocked'])->group(function () {
     Route::post('patients/storePatientAndHistory', [PatientController::class, 'storePatientAndHistory']);
     Route::post('patients/register-with-auto-approval', [PatientController::class, 'storePatientAndHistoryAutoApproved']);
     Route::post('patients/updatePatientAndHistory/{patient_id}', [PatientController::class, 'updatePatientAndHistory']);
+    Route::get('patients/showForUpdate/{patientId}/documents/{historyId}/{document}', [PatientController::class, 'editDocument'])
+        ->whereNumber('patientId')->whereNumber('historyId')->whereIn('document', ['history_file', 'mri_file']);
     Route::get('patients/showForUpdate/{patient_id}', [PatientController::class, 'showForUpdate']);
     Route::get('patientsHistories', [PatientController::class, 'patientsHistories']);
     Route::delete('patients/delete/{id}', [PatientController::class, 'delete']);
@@ -113,6 +115,7 @@ Route::middleware(['auth:sanctum', 'not.blocked'])->group(function () {
 
     // REFERRAL APIs
     Route::resource('referrals', ReferralController::class);
+    Route::get('referrals/{id}/documents/{document}', [ReferralController::class, 'show'])->whereNumber('id');
     Route::get('referralwithbills', [ReferralController::class, 'getReferralwithBills']);
     Route::get('referral/{referral_id}', [ReferralController::class, 'getReferralById']);
     Route::post('referral/action', [ReferralController::class, 'handleAction']);
@@ -242,6 +245,7 @@ Route::middleware(['auth:sanctum', 'not.blocked'])->group(function () {
         Route::get('/', [PatientHistoryController::class, 'index']);
         Route::get('/{id}/workflow-events', [App\Http\Controllers\API\PatientHistoryWorkflowController::class, 'index'])->whereNumber('id');
         Route::get('/{id}', [PatientHistoryController::class, 'show']);
+        Route::get('/{id}/documents/{document}', [PatientHistoryController::class, 'show'])->whereNumber('id');
         Route::post('/', [PatientHistoryController::class, 'store']);
         Route::post('/update/{id}', [PatientHistoryController::class, 'update']);
         Route::delete('/{id}', [PatientHistoryController::class, 'destroy']);
@@ -263,6 +267,8 @@ Route::middleware(['auth:sanctum', 'not.blocked'])->group(function () {
         Route::get('patients', [TelemedicineController::class, 'patients']);
         Route::get('requests', [TelemedicineController::class, 'index']);
         Route::get('requests/{id}', [TelemedicineController::class, 'show'])->whereNumber('id');
+        Route::get('requests/{id}/history', [TelemedicineController::class, 'caseHistory'])->whereNumber('id');
+        Route::get('requests/{id}/history/pdf', [TelemedicineController::class, 'casePdf'])->whereNumber('id');
         Route::post('requests', [TelemedicineController::class, 'store']);
         Route::get('hospitals', [TelemedicineController::class, 'hospitals']);
         Route::get('hospitals/{hospitalId}/coordinators', [TelemedicineController::class, 'coordinators'])->whereNumber('hospitalId');

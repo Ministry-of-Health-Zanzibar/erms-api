@@ -13,6 +13,7 @@ class PatientHistory extends Model
     use HasFactory, SoftDeletes, LogsActivity;
 
     protected $table = 'patient_histories';
+    protected $hidden = ['mri_file'];
     protected $appends = ['status_tracking','progress_percentage'];
     protected $primaryKey = 'patient_histories_id';
     public $incrementing = true;
@@ -36,6 +37,7 @@ class PatientHistory extends Model
         'board_comments',
         'board_reason_id',
         'history_file',
+        'mri_file',
         'status',
         'mkurugenzi_tiba_comments',
         'dg_comments',

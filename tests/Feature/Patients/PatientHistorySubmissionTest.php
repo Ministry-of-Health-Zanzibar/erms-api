@@ -5,8 +5,10 @@ namespace Tests\Feature\Patients;
 use App\Models\PatientHistory;
 use App\Models\User;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Mockery;
 use Tests\TestCase;
 
@@ -93,7 +95,7 @@ class PatientHistorySubmissionTest extends TestCase
         $this->assertDatabaseCount('patient_histories', 0);
     }
 
-    public function test_registration_preserves_referral_symbols_and_text_after_a_pasted_null(): void
+    private function preparePatientForm(): void
     {
         $this->seedPatientVisibilityRecords();
         $this->loginPatientViewer(4, 'ROLE HOSPITAL USER', true, 'hospital@mohz.go.tz');
@@ -101,6 +103,8 @@ class PatientHistorySubmissionTest extends TestCase
         Schema::table('patient_histories', function (Blueprint $table): void {
             $table->integer('created_by')->nullable();
             $table->string('file_number')->nullable();
+            $table->string('history_file')->nullable();
+            $table->string('mri_file')->nullable();
             foreach (['history_of_presenting_illness', 'physical_findings', 'investigations', 'management_done'] as $field) {
                 $table->text($field)->nullable();
             }
@@ -117,6 +121,27 @@ class PatientHistorySubmissionTest extends TestCase
             }
         }
 
+        Schema::create('patient_files', function (Blueprint $table): void {
+            $table->id('file_id');
+            $table->integer('patient_id');
+            $table->integer('telemedicine_request_id')->nullable();
+            $table->string('file_type');
+            $table->string('file_path');
+            $table->softDeletes();
+        });
+        Schema::create('insurances', function (Blueprint $table): void {
+            $table->id('insurance_id');
+            $table->integer('patient_id');
+            $table->timestamps();
+            $table->softDeletes();
+        });
+        Storage::fake('local');
+        $this->app->usePublicPath(Storage::disk('local')->path('public'));
+    }
+
+    public function test_registration_preserves_referral_symbols_and_text_after_a_pasted_null(): void
+    {
+        $this->preparePatientForm();
         $fields = [
             'file_number' => 'REF/26-#01(A)',
             'history_of_presenting_illness' => "Pain < 2 days,\0fever ≥ 38°C",
@@ -133,6 +158,127 @@ class PatientHistorySubmissionTest extends TestCase
         $fields['history_of_presenting_illness'] = 'Pain < 2 days, fever ≥ 38°C';
         $this->assertSame($fields, $history->only(array_keys($fields)));
         $this->assertSame("ENT & O'Brien’s review + follow-up", $history->reason->referral_reason_name);
+    }
+
+    public function test_edit_preserves_and_replaces_the_two_documents_independently(): void
+    {
+        $this->preparePatientForm();
+        $pdf = new \Dompdf\Dompdf();
+        $pdf->loadHtml('Synthetic patient document');
+        $pdf->render();
+        $upload = fn () => UploadedFile::fake()->createWithContent('sample.pdf', $pdf->output());
+        $data = ['name' => 'Sample', 'location_id' => '1', 'case_type' => 'Emergency', 'has_insurance' => '0', 'reason_id' => 1];
+        $saved = $this->post('/api/patients/storePatientAndHistory', $data + [
+            'history_file' => $upload(), 'mri_file' => $upload(),
+        ])->assertCreated();
+        $history = PatientHistory::findOrFail($saved->json('data.history.patient_histories_id'));
+        $data['history_id'] = $history->getKey();
+        $edit = '/api/patients/showForUpdate/'.$history->patient_id;
+        $update = '/api/patients/updatePatientAndHistory/'.$history->patient_id;
+        $preview = $edit.'/documents/'.$history->getKey().'/';
+        $this->getJson($edit)->assertOk()->assertJsonPath('data.history.has_investigation_result', true);
+        $this->get($preview.'mri_file')->assertOk()->assertHeader('Content-Type', 'application/pdf');
+        $this->get($preview.'history_file')->assertOk();
+        $original = $history->only('history_file', 'mri_file');
+        $this->post($update, $data)->assertOk();
+        $this->assertSame($original, $history->refresh()->only('history_file', 'mri_file'));
+        $this->post($update, $data + ['mri_file' => $upload()])->assertOk();
+        $this->assertSame($original['history_file'], $history->refresh()->history_file);
+        $this->assertNotSame($original['mri_file'], $history->mri_file);
+        Storage::disk('local')->assertMissing($original['mri_file']);
+        $result = $history->mri_file;
+        $this->post($update, $data + ['history_file' => $upload()])->assertOk();
+        $this->assertSame($result, $history->refresh()->mri_file);
+        $this->assertFileDoesNotExist(public_path($original['history_file']));
+        $letter = $history->history_file;
+        $this->post($update, $data + ['history_file' => $upload(), 'mri_file' => $upload()])->assertOk();
+        $history->refresh();
+        $this->assertFileDoesNotExist(public_path($letter));
+        Storage::disk('local')->assertMissing($result);
+        Storage::disk('local')->assertExists($history->mri_file);
+        $this->assertFileExists(public_path($history->history_file));
+
+        $this->loginPatientViewer(1, 'ROLE ADMIN');
+        $this->getJson($edit)->assertOk()->assertJsonPath('data.history.has_investigation_result', false);
+        $this->getJson($preview.'mri_file')->assertForbidden();
+        $this->post($update, $data + ['mri_file' => $upload()])->assertUnprocessable()->assertJsonValidationErrors('mri_file');
+    }
+
+    public function test_edit_requires_a_missing_investigation_result_and_rejects_a_stale_history(): void
+    {
+        $this->preparePatientForm();
+        $data = ['name' => 'Sample', 'case_type' => 'Emergency', 'has_insurance' => '0', 'reason_id' => 1, 'history_id' => 1];
+        $update = '/api/patients/updatePatientAndHistory/1';
+        $this->post($update, $data)->assertUnprocessable()->assertJsonValidationErrors('mri_file');
+        $this->post($update, $data + [
+            'mri_file' => UploadedFile::fake()->create('too-big.png', 2049),
+            'history_file' => UploadedFile::fake()->create('invalid.jpg'),
+        ])->assertUnprocessable()->assertJsonValidationErrors(['history_file', 'mri_file']);
+        $image = UploadedFile::fake()->create('scan.png', 50);
+        $this->post($update, $data + ['mri_file' => $image])->assertOk();
+        $history = PatientHistory::findOrFail(1);
+        Storage::disk('local')->assertExists($history->mri_file);
+        $this->post($update, ['history_id' => 2] + $data)->assertStatus(409);
+        $this->getJson('/api/patients/showForUpdate/1/documents/2/mri_file')->assertNotFound();
+        Storage::disk('local')->delete($history->mri_file);
+        $this->post($update, $data)->assertUnprocessable()->assertJsonValidationErrors('mri_file');
+    }
+
+    public function test_edit_rollback_keeps_originals_and_removes_new_files(): void
+    {
+        $this->preparePatientForm();
+        $disk = Storage::disk('local');
+        $original = ['history_file' => 'uploads/historyFiles/letter.pdf', 'mri_file' => 'patient-histories/mri/result.pdf'];
+        $disk->put('public/'.$original['history_file'], 'original letter');
+        $disk->put($original['mri_file'], 'original result');
+        PatientHistory::findOrFail(1)->update($original);
+        PatientHistory::updating(function (PatientHistory $history): void {
+            if ($history->isDirty('mri_file')) {
+                throw new \RuntimeException('Simulated attachment write failure');
+            }
+        });
+        $this->post('/api/patients/updatePatientAndHistory/1', [
+            'history_id' => 1, 'name' => 'Sample', 'case_type' => 'Emergency', 'has_insurance' => '0', 'reason_id' => 1,
+            'history_file' => UploadedFile::fake()->create('replacement.pdf', 10),
+            'mri_file' => UploadedFile::fake()->create('replacement.png', 10),
+        ])->assertStatus(500);
+        $this->assertSame($original, PatientHistory::findOrFail(1)->only(array_keys($original)));
+        $this->assertEqualsCanonicalizing(['public/'.$original['history_file'], $original['mri_file']], $disk->allFiles());
+    }
+
+    public function test_edited_documents_are_used_for_the_linked_history_and_telemedicine_pdf(): void
+    {
+        $this->preparePatientForm();
+        Schema::create('telemedicine_requests', function (Blueprint $table): void {
+            $table->id('telemedicine_request_id');
+            $table->integer('patient_histories_id');
+            $table->integer('patient_id');
+            $table->integer('created_by');
+            $table->softDeletes();
+        });
+        DB::table('telemedicine_requests')->insert([
+            'telemedicine_request_id' => 9, 'patient_histories_id' => 1, 'patient_id' => 1, 'created_by' => 7,
+        ]);
+        $pdf = new \Dompdf\Dompdf();
+        $pdf->loadHtml('Updated patient document');
+        $pdf->render();
+        $upload = fn () => UploadedFile::fake()->createWithContent('updated.pdf', $pdf->output());
+        $this->post('/api/patients/updatePatientAndHistory/1', [
+            'name' => 'Sample', 'case_type' => 'Emergency', 'has_insurance' => '0', 'reason_id' => 1,
+            'history_id' => 1, 'history_file' => $upload(), 'mri_file' => $upload(),
+        ])->assertOk();
+        $history = PatientHistory::findOrFail(1);
+        $files = app(\App\Services\Telemedicine\TelemedicineCaseDocuments::class)->forRecord($history, 9);
+        $this->assertSame(public_path($history->history_file), $files['history_file']);
+        $this->assertSame(Storage::disk('local')->path($history->mri_file), $files['mri_file']);
+        $this->loginPatientViewer(7, 'ROLE TELEMEDICINE COORDINATOR');
+        $this->getJson('/api/telemedicine/requests/9/history')->assertOk()
+            ->assertJsonPath('data.documents', ['Referral letter', 'Investigation result'])
+            ->assertJsonPath('data.missing', []);
+        if ((new \Symfony\Component\Process\ExecutableFinder())->find('pdfunite', null, ['/opt/local/bin', '/opt/homebrew/bin'])) {
+            $response = $this->get('/api/telemedicine/requests/9/history/pdf')->assertOk();
+            $this->assertStringStartsWith('%PDF-', $response->getContent());
+        }
     }
 
     public function test_add_history_enters_the_medical_board_queue_without_forging_approval(): void
@@ -237,6 +383,7 @@ class PatientHistorySubmissionTest extends TestCase
         Schema::create('geographical_locations', function (Blueprint $t): void {
             $t->string('location_id')->primary();
             $t->string('location_name');
+            $t->softDeletes();
         });
         Schema::create('users', function (Blueprint $t): void {
             $t->id();

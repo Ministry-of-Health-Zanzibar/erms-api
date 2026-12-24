@@ -12,6 +12,7 @@ use App\Models\TelemedicineRequest;
 use App\Models\TelemedicineRequestDocument;
 use App\Models\User;
 use App\Services\Telemedicine\TelemedicineWorkflowService;
+use App\Services\Telemedicine\TelemedicineCaseDocuments;
 use App\Support\Pagination;
 use App\Support\SuperAdminAccess;
 use App\Support\TelemedicineAccess;
@@ -130,6 +131,49 @@ class TelemedicineController extends Controller
         }
 
         return response()->json(['data' => $request, 'statusCode' => 200]);
+    }
+
+    private function coordinatorCase(int $id): TelemedicineRequest
+    {
+        $user = auth()->user();
+        abort_unless(SuperAdminAccess::allowed($user) || TelemedicineAccess::isCoordinator($user), 403);
+        $case = TelemedicineRequest::with('patientHistory')->findOrFail($id);
+        abort_unless($case->patientHistory
+            && (int) $case->patientHistory->patient_id === (int) $case->patient_id
+            && TelemedicineAccess::canAccessRequest($user, $case), 404);
+
+        return $case;
+    }
+
+    public function caseHistory(int $id, TelemedicineCaseDocuments $documents)
+    {
+        $case = $this->coordinatorCase($id);
+        $history = $case->patientHistory;
+        $files = $documents->files($case);
+
+        return response()->json(['data' => [
+            ...$history->only([
+                'file_number', 'referring_doctor', 'referring_date', 'case_type',
+                'history_of_presenting_illness', 'physical_findings', 'investigations', 'management_done',
+            ]),
+            'reason' => $history->reason?->referral_reason_name,
+            'diagnoses' => $history->diagnoses->pluck('diagnosis_name'),
+            'documents' => array_keys($files),
+            'missing' => array_keys($files, null, true),
+        ]])->header('Cache-Control', 'private, no-store');
+    }
+
+    public function casePdf(int $id, TelemedicineCaseDocuments $documents)
+    {
+        $case = $this->coordinatorCase($id);
+        $pdf = $documents->combinedPdf($documents->files($case));
+
+        return response($pdf, 200, [
+            'Content-Type' => 'application/pdf',
+            'Content-Disposition' => 'inline; filename="telemedicine-'.$id.'.pdf"',
+            'Cache-Control' => 'private, no-store',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
     }
 
     public function patients(Request $request)

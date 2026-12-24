@@ -16,6 +16,7 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
 use App\Services\PatientHistoryWorkflowService;
 use App\Services\ReasonResolver;
+use App\Services\Telemedicine\TelemedicineCaseDocuments;
 use App\Support\Pagination;
 use App\Support\PatientVisibility;
 use App\Support\SuperAdminAccess;
@@ -495,7 +496,7 @@ class PatientHistoryController extends Controller
     //         'statusCode' => 200
     //     ]);
     // }
-    public function show(int $id)
+    public function show(int $id, ?string $document = null)
     {
         $user = auth()->user();
 
@@ -546,6 +547,13 @@ class PatientHistoryController extends Controller
                 'statusCode' => 404,
             ], 404);
         }
+
+        $documents = app(TelemedicineCaseDocuments::class);
+        $files = $documents->forRecord($history);
+        if ($document !== null) {
+            return $documents->preview($files, $document);
+        }
+        $history->setAttribute('case_documents', $documents->describe($files));
 
         if (Schema::hasTable('telemedicine_requests') && TelemedicineAccess::canView($user)) {
             $telemedicineRequest = TelemedicineRequest::query()

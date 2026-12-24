@@ -7,9 +7,12 @@ use App\Http\Helpers\Helper;
 use App\Mail\NewPatientRecordNotification;
 use App\Models\Patient;
 use App\Models\PatientFile;
+use App\Models\PatientHistory;
 use App\Services\MatibabuService;
 use App\Services\PatientHistoryWorkflowService;
 use App\Services\ReasonResolver;
+use App\Services\Telemedicine\TelemedicineCaseDocuments;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -535,7 +538,8 @@ class PatientController extends Controller
             'reason_id' => ['nullable', 'numeric', 'exists:reasons,reason_id'],
             'custom_reason' => ['nullable', 'string', 'max:255'],
             'case_type' => ['required', 'in:Emergency,Routine'],
-            'history_file' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:2048'],
+            'history_file' => ['nullable', ...TelemedicineCaseDocuments::UPLOAD_RULES],
+            'mri_file' => [$request->hasFile('mri_file') && ! $user->hasRole('ROLE HOSPITAL USER') ? 'prohibited' : 'nullable', ...TelemedicineCaseDocuments::UPLOAD_RULES],
             'diagnosis_ids' => ['nullable', 'array'],
             'diagnosis_ids.*' => ['exists:diagnoses,diagnosis_id'],
 
@@ -560,6 +564,7 @@ class PatientController extends Controller
             }
         }
 
+        $mriPath = null;
         DB::beginTransaction();
         try {
             $reasonId = app(ReasonResolver::class)->resolve(
@@ -638,6 +643,10 @@ class PatientController extends Controller
                 );
             }
 
+            if ($request->hasFile('mri_file')) {
+                $mriPath = TelemedicineCaseDocuments::storeFile($request->file('mri_file'), 'patient-histories/mri');
+                $patientHistory->update(['mri_file' => $mriPath]);
+            }
             if ($request->hasFile('history_file')) {
                 $file = $request->file('history_file');
                 $fileName = 'history_'.time().'_'.uniqid().'.'.$file->getClientOriginalExtension();
@@ -646,6 +655,7 @@ class PatientController extends Controller
             }
 
             DB::commit();
+            $mriPath = null;
 
             if (! $isDataEntry) {
                 // NOTIFICATIONS
@@ -672,6 +682,9 @@ class PatientController extends Controller
             ], 201);
         } catch (\Throwable $e) {
             DB::rollBack();
+            if ($mriPath) {
+                Storage::disk('local')->delete($mriPath);
+            }
 
             return Helper::serverError($e, 'Failed to process the patient record.');
         }
@@ -898,6 +911,8 @@ class PatientController extends Controller
             'has_insurance' => filter_var($request->has_insurance, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE),
         ]);
 
+        $hospitalUser = $user->hasRole('ROLE HOSPITAL USER');
+        $documents = app(TelemedicineCaseDocuments::class);
         // Validation - Inatumia $requirement kwa fields husika
         $validator = Validator::make($request->all(), [
             'name' => [$requirement, 'string', 'max:255'],
@@ -915,7 +930,9 @@ class PatientController extends Controller
             'reason_id' => ['nullable', 'numeric', 'exists:reasons,reason_id'],
             'custom_reason' => ['nullable', 'string', 'max:255'],
             'case_type' => ['required', 'in:Emergency,Routine'],
-            'history_file' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:2048'],
+            'history_id' => ['sometimes', 'integer'],
+            'history_file' => ['nullable', 'file', 'mimes:pdf', 'max:1024'],
+            'mri_file' => [$hospitalUser ? 'nullable' : 'prohibited', ...TelemedicineCaseDocuments::UPLOAD_RULES],
             'diagnosis_ids' => ['nullable', 'array'],
             'diagnosis_ids.*' => ['exists:diagnoses,diagnosis_id'],
             'history_of_presenting_illness' => ['nullable', 'string'],
@@ -937,15 +954,33 @@ class PatientController extends Controller
             return response()->json(['status' => 'error', 'errors' => $validator->errors(), 'statusCode' => 422], 422);
         }
 
+        $newFiles = [];
+        $replacedFiles = [];
         DB::beginTransaction();
         try {
+            $patients = Patient::query();
+            PatientVisibility::apply($patients, $user);
+            $patient = $patients->lockForUpdate()->find($patient_id);
+            $patientHistory = $patient?->patientHistories()->latest('patient_histories_id')->lockForUpdate()->first();
+            if (! $patientHistory) {
+                DB::rollBack();
+                return response()->json(['message' => 'Patient history not found.', 'statusCode' => 404], 404);
+            }
+            if ($request->filled('history_id') && (int) $request->history_id !== (int) $patientHistory->getKey()) {
+                DB::rollBack();
+                return response()->json(['message' => 'The latest history has changed. Reopen the patient before saving.', 'statusCode' => 409], 409);
+            }
+
+            $savedFiles = $documents->historyFiles($patientHistory);
+            if ($hospitalUser && empty($savedFiles['mri_file']) && ! $request->hasFile('mri_file')) {
+                DB::rollBack();
+                $message = 'Attach the investigation result.';
+                return response()->json(['message' => $message, 'errors' => ['mri_file' => [$message]], 'statusCode' => 422], 422);
+            }
             $reasonId = app(ReasonResolver::class)->resolve(
                 $request->input('reason_id'),
                 $request->input('custom_reason')
             );
-
-            // 1. Tafuta mgonjwa
-            $patient = \App\Models\Patient::findOrFail($patient_id);
 
             // 2. Update taarifa za mgonjwa
             $patient->update([
@@ -959,15 +994,6 @@ class PatientController extends Controller
                 'job' => $request->job,
                 'position' => $request->position,
             ]);
-
-            // 3. Tafuta historia ya hivi karibuni (Latest History)
-            $patientHistory = \App\Models\PatientHistory::where('patient_id', $patient_id)
-                ->latest('patient_histories_id')
-                ->first();
-
-            if (! $patientHistory) {
-                return response(['message' => 'No medical history found for this patient to update.', 'statusCode' => 404], 404);
-            }
 
             // 4. Update historia
             $patientHistory->update([
@@ -1001,20 +1027,24 @@ class PatientController extends Controller
                 );
             }
 
-            // 7. Handle File Upload (Replace old file if exists)
+            // Keep the originals until both replacements and the history update have committed.
+            $paths = [];
             if ($request->hasFile('history_file')) {
-                if ($patientHistory->history_file && file_exists(public_path($patientHistory->history_file))) {
-                    @unlink(public_path($patientHistory->history_file));
-                }
                 $file = $request->file('history_file');
-                $fileName = 'history_'.time().'_'.uniqid().'.'.$file->getClientOriginalExtension();
-                $file->move(public_path('uploads/historyFiles'), $fileName);
-                $patientHistory->update(['history_file' => 'uploads/historyFiles/'.$fileName]);
+                $name = 'history_'.$file->hashName();
+                $file->move(public_path('uploads/historyFiles'), $name);
+                $paths['history_file'] = 'uploads/historyFiles/'.$name;
+                $newFiles[] = public_path($paths['history_file']);
             }
-
-            DB::commit();
-
-            return response([
+            if ($request->hasFile('mri_file')) {
+                $paths['mri_file'] = TelemedicineCaseDocuments::storeFile($request->file('mri_file'), 'patient-histories/mri');
+                $newFiles[] = Storage::disk('local')->path($paths['mri_file']);
+            }
+            if ($paths) {
+                $replacedFiles = array_filter(array_intersect_key($savedFiles, $paths));
+                $patientHistory->update($paths);
+            }
+            $result = response([
                 'data' => [
                     'patient' => $patient->load('geographicalLocation'),
                     'history' => $patientHistory->load(['diagnoses', 'reason']),
@@ -1022,11 +1052,34 @@ class PatientController extends Controller
                 'message' => 'Patient and medical history updated successfully',
                 'statusCode' => 200,
             ], 200);
+            DB::commit();
         } catch (\Throwable $e) {
             DB::rollBack();
+            foreach ($newFiles as $path) {
+                rescue(fn () => unlink($path));
+            }
 
             return Helper::serverError($e, 'Failed to update the patient record.');
         }
+
+        foreach ($replacedFiles as $path) {
+            rescue(fn () => unlink($path));
+        }
+
+        return $result;
+    }
+
+    public function editDocument(int $patientId, int $historyId, string $document, TelemedicineCaseDocuments $documents)
+    {
+        $user = auth()->user();
+        abort_unless($user->can('View Patient') && $user->can('Update Patient'), 403);
+        abort_if($document === 'mri_file' && ! $user->hasRole('ROLE HOSPITAL USER'), 403);
+        $patients = Patient::query();
+        PatientVisibility::apply($patients, $user);
+        $history = $patients->findOrFail($patientId)->patientHistories()->latest('patient_histories_id')->firstOrFail();
+        abort_unless((int) $history->getKey() === $historyId, 404);
+
+        return $documents->preview($documents->historyFiles($history), $document);
     }
 
     public function showForUpdate($patient_id)
@@ -1058,6 +1111,10 @@ class PatientController extends Controller
 
             // Kuchukua historia ya kwanza (ambayo ni latest kutokana na query hapo juu)
             $history = $patient->patientHistories->first();
+            $files = $history ? app(TelemedicineCaseDocuments::class)->historyFiles($history) : [];
+            if (! $user->hasRole('ROLE HOSPITAL USER')) {
+                unset($files['mri_file']);
+            }
 
             return response([
                 'data' => [
@@ -1083,7 +1140,8 @@ class PatientController extends Controller
                         'physical_findings' => $history->physical_findings,
                         'investigations' => $history->investigations,
                         'management_done' => $history->management_done,
-                        'history_file' => $history->history_file ? asset($history->history_file) : null,
+                        'history_file' => ! empty($files['history_file']) ? asset($history->history_file) : null,
+                        'has_investigation_result' => ! empty($files['mri_file']),
                         'reason_details' => $history->reason,
                         'diagnoses' => $history->diagnoses,
                     ] : null,
