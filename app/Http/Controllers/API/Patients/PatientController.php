@@ -505,6 +505,17 @@ class PatientController extends Controller
         $isDataEntry = ($user->email === 'hospital@mohz.go.tz');
         $requirement = $isDataEntry ? 'nullable' : 'required';
 
+        // A pasted NUL truncates PostgreSQL text parameters. Keep adjacent values separated.
+        $letterText = $request->only([
+            'file_number', 'custom_reason', 'history_of_presenting_illness',
+            'physical_findings', 'investigations', 'management_done',
+        ]);
+        foreach ($letterText as $field => $value) {
+            if (is_string($value) && str_contains($value, "\0")) {
+                $request->merge([$field => str_replace("\0", ' ', $value)]);
+            }
+        }
+
         $request->merge([
             'has_insurance' => filter_var($request->has_insurance, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE),
         ]);
