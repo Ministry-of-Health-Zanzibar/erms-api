@@ -24,11 +24,7 @@ final class TelemedicineCaseDocuments
         'history_file' => 'Referral letter',
         'birth_file' => 'Birth certificate',
         'passport_file' => 'Passport',
-<<<<<<< HEAD
-        'mri_file' => 'MRI report',
-=======
         'mri_file' => 'Investigation result',
->>>>>>> itsmryussuf
     ];
 
     public static function storeFile(UploadedFile $file, string $directory): string
@@ -80,11 +76,7 @@ final class TelemedicineCaseDocuments
         return $labelled;
     }
 
-<<<<<<< HEAD
-    private function historyFiles(PatientHistory $history, ?int $requestId): array
-=======
     public function historyFiles(PatientHistory $history, ?int $requestId = null): array
->>>>>>> itsmryussuf
     {
         $files = [];
         if ($history->history_file) {

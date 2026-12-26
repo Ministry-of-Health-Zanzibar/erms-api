@@ -17,10 +17,7 @@ use Illuminate\Support\Facades\Validator;
 use App\Services\PatientHistoryWorkflowService;
 use App\Services\ReasonResolver;
 use App\Services\Telemedicine\TelemedicineCaseDocuments;
-<<<<<<< HEAD
 use Illuminate\Support\Facades\Storage;
-=======
->>>>>>> itsmryussuf
 use App\Support\Pagination;
 use App\Support\PatientVisibility;
 use App\Support\SuperAdminAccess;

@@ -40,6 +40,7 @@ class PatientHistorySubmissionTest extends TestCase
         });
         Schema::create('patient_histories', function (Blueprint $t): void {
             $t->bigIncrements('patient_histories_id'); $t->integer('patient_id'); $t->integer('reason_id');
+            $t->integer('created_by')->nullable();
             // Exercise a real legacy database default, not just an in-memory model.
             $t->string('status')->default('pending'); $t->string('case_type')->default('Emergency');
             $t->string('referring_doctor')->nullable(); $t->date('referring_date')->nullable();
@@ -70,6 +71,7 @@ class PatientHistorySubmissionTest extends TestCase
         $user->forceFill(['id' => 1, 'first_name' => 'Hospital', 'last_name' => 'Doctor', 'is_blocked' => false]);
         $user->shouldReceive('can')->with('Create Patient History')->andReturn($allowed);
         $user->shouldReceive('can')->with('Create Patient')->andReturn($allowed);
+        $user->shouldReceive('hasRole')->with('ROLE HOSPITAL USER')->andReturn(false);
         $this->actingAs($user, 'sanctum');
     }
 
@@ -101,7 +103,6 @@ class PatientHistorySubmissionTest extends TestCase
         $this->loginPatientViewer(4, 'ROLE HOSPITAL USER', true, 'hospital@mohz.go.tz');
         DB::table('geographical_locations')->insert(['location_id' => '1', 'location_name' => 'Sample']);
         Schema::table('patient_histories', function (Blueprint $table): void {
-            $table->integer('created_by')->nullable();
             $table->string('file_number')->nullable();
             $table->string('history_file')->nullable();
             $table->string('mri_file')->nullable();
@@ -395,9 +396,14 @@ class PatientHistorySubmissionTest extends TestCase
             $t->string('hospital_name');
             $t->softDeletes();
         });
+        Schema::create('hospital_roles', function (Blueprint $t): void {
+            $t->id();
+            $t->string('name');
+        });
         Schema::create('hospital_user', function (Blueprint $t): void {
             $t->unsignedBigInteger('user_id');
             $t->unsignedBigInteger('hospital_id');
+            $t->unsignedBigInteger('hospital_role_id')->nullable();
             $t->string('role')->nullable();
         });
 

@@ -538,13 +538,8 @@ class PatientController extends Controller
             'reason_id' => ['nullable', 'numeric', 'exists:reasons,reason_id'],
             'custom_reason' => ['nullable', 'string', 'max:255'],
             'case_type' => ['required', 'in:Emergency,Routine'],
-<<<<<<< HEAD
-            'history_file' => [$user->hasRole('ROLE HOSPITAL USER') ? 'required' : 'nullable', ...TelemedicineCaseDocuments::UPLOAD_RULES],
-            'mri_file' => [$user->hasRole('ROLE HOSPITAL USER') ? 'required' : 'prohibited', ...TelemedicineCaseDocuments::UPLOAD_RULES],
-=======
             'history_file' => ['nullable', ...TelemedicineCaseDocuments::UPLOAD_RULES],
             'mri_file' => [$request->hasFile('mri_file') && ! $user->hasRole('ROLE HOSPITAL USER') ? 'prohibited' : 'nullable', ...TelemedicineCaseDocuments::UPLOAD_RULES],
->>>>>>> itsmryussuf
             'diagnosis_ids' => ['nullable', 'array'],
             'diagnosis_ids.*' => ['exists:diagnoses,diagnosis_id'],
 
